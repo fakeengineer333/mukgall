@@ -11,6 +11,23 @@ if (process.env.UPSTASH_REDIS_REST_URL && process.env.UPSTASH_REDIS_REST_TOKEN) 
 
 // In-memory fallback for local development without Redis
 const memoryStore = new Map<string, { count: number; expiresAt: number }>();
+const MAX_MEMORY_ENTRIES = 1000;
+
+function pruneAndCapMemoryStore(now: number) {
+  if (memoryStore.size < MAX_MEMORY_ENTRIES) return;
+
+  for (const [k, entry] of memoryStore.entries()) {
+    if (entry.expiresAt < now) {
+      memoryStore.delete(k);
+    }
+  }
+
+  while (memoryStore.size >= MAX_MEMORY_ENTRIES) {
+    const oldestKey = memoryStore.keys().next().value;
+    if (oldestKey === undefined) break;
+    memoryStore.delete(oldestKey);
+  }
+}
 
 export interface RateLimitResult {
   success: boolean;
@@ -65,6 +82,11 @@ export async function checkRateLimit(
   // In-memory fallback
   const record = memoryStore.get(key);
   if (!record || record.expiresAt < now) {
+    if (record) {
+      memoryStore.delete(key);
+    } else {
+      pruneAndCapMemoryStore(now);
+    }
     memoryStore.set(key, {
       count: 1,
       expiresAt: now + windowSeconds * 1000,
@@ -78,6 +100,9 @@ export async function checkRateLimit(
   }
 
   record.count += 1;
+  // Refresh insertion order for LRU eviction
+  memoryStore.delete(key);
+  memoryStore.set(key, record);
   const success = record.count <= maxRequests;
   const remaining = Math.max(0, maxRequests - record.count);
 

@@ -39,12 +39,21 @@ export async function generateMetadata({
     return { title: "게시글을 찾을 수 없습니다" };
   }
 
+  const normalizedContent = (typedPost.content || "")
+    .replace(/\s+/g, " ")
+    .trim();
+  const description = normalizedContent
+    ? normalizedContent.length > 140
+      ? `${normalizedContent.slice(0, 140)}...`
+      : normalizedContent
+    : "묵호 커뮤니티 사이트";
+
   return {
     title: typedPost.title,
-    description: "묵호 커뮤니티 사이트",
+    description,
     openGraph: {
       title: `${typedPost.title} - 묵호 갤러리`,
-      description: "묵호 커뮤니티 사이트",
+      description,
       images:
         Array.isArray(typedPost.image_urls) && typedPost.image_urls.length > 0
           ? [typedPost.image_urls[0]]

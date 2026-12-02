@@ -53,4 +53,19 @@ describe("checkRateLimit (in-memory fallback)", () => {
       Date.now = realDateNow;
     }
   });
+
+  it("evicts oldest entries when in-memory store exceeds capacity", async () => {
+    const prefix = `test-cap-${Math.random()}-`;
+    const firstKey = `${prefix}0`;
+    await checkRateLimit(firstKey, 1, 60);
+
+    for (let i = 1; i <= 1005; i++) {
+      const res = await checkRateLimit(`${prefix}${i}`, 1, 60);
+      assert.equal(res.success, true);
+    }
+
+    // Oldest key should have been evicted, so it starts fresh instead of being blocked
+    const recheckedFirst = await checkRateLimit(firstKey, 1, 60);
+    assert.equal(recheckedFirst.success, true);
+  });
 });
