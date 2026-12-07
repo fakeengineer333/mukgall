@@ -651,6 +651,7 @@ export function CommentSection({
                       content={comment.content}
                       bubbleStyle="comment"
                       compactPreview={true}
+                      maxLines={10}
                     />
                   </div>
                 )}

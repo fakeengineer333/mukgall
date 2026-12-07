@@ -380,6 +380,7 @@ export function SignupForm() {
                 name="username"
                 type="text"
                 placeholder="닉네임 입력 (2~20자)"
+                maxLength={20}
                 value={username}
                 onChange={(e) => {
                   setUsername(e.target.value);

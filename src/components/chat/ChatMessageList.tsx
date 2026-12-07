@@ -551,6 +551,7 @@ export function ChatMessageList({
                       content={msg.content}
                       bubbleStyle="me"
                       compactPreview={true}
+                          maxLines={10}
                     />
                   )}
                 </div>
@@ -596,6 +597,7 @@ export function ChatMessageList({
                           content={msg.content}
                           bubbleStyle="other"
                           compactPreview={true}
+                          maxLines={10}
                         />
                       )}
                     </div>

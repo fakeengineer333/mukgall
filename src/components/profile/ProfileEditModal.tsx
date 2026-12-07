@@ -188,6 +188,7 @@ export function ProfileEditModal({ profile }: ProfileEditModalProps) {
                 <Input
                   id="edit-username"
                   name="username"
+                  maxLength={20}
                   value={username}
                   onChange={(e) => {
                     setUsername(e.target.value);
