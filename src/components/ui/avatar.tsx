@@ -3,6 +3,7 @@
 import * as React from "react";
 import { cn } from "@/lib/utils";
 import Image from "next/image";
+import { isAllowedStorageImageUrl } from "@/lib/urlSafety";
 
 interface AvatarProps extends React.HTMLAttributes<HTMLDivElement> {
   src?: string | null;
@@ -18,6 +19,12 @@ const sizeClasses = {
   xl: "h-20 w-20 text-xl font-bold",
 };
 
+function canOptimizeAvatarSrc(src: string | null | undefined): boolean {
+  if (!src) return false;
+  if (src.startsWith("/") || src.startsWith("blob:")) return true;
+  return isAllowedStorageImageUrl(src, ["avatars", "chat-images", "gallery-images"]);
+}
+
 export function Avatar({
   src,
   alt = "User Avatar",
@@ -26,9 +33,11 @@ export function Avatar({
   className,
   ...props
 }: AvatarProps) {
-  const [imageError, setImageError] = React.useState(false);
+  const [failedSrc, setFailedSrc] = React.useState<string | null>(null);
 
   const initial = (fallbackText || "?").slice(0, 1).toUpperCase();
+  const showImage =
+    Boolean(src) && src !== failedSrc && canOptimizeAvatarSrc(src);
 
   return (
     <div
@@ -39,14 +48,14 @@ export function Avatar({
       )}
       {...props}
     >
-      {src && !imageError ? (
+      {showImage && src ? (
         <Image
           src={src}
           alt={alt}
           fill
           sizes="80px"
           className="object-cover"
-          onError={() => setImageError(true)}
+          onError={() => setFailedSrc(src)}
         />
       ) : (
         <span>{initial}</span>

@@ -1,5 +1,6 @@
 import { headers } from "next/headers";
 import { createAdminClient } from "@/lib/supabase/admin";
+import { extractClientIp } from "@/lib/ssrfGuard";
 import { AuditAction, Json } from "@/types";
 
 interface RecordAuditLogParams {
@@ -19,15 +20,8 @@ export async function recordAuditLog({
 }: RecordAuditLogParams): Promise<void> {
   try {
     const headersList = await headers();
-    
-    // Extract Client IP (X-Forwarded-For or X-Real-IP)
-    const forwardedFor = headersList.get("x-forwarded-for");
-    const ipAddress = forwardedFor
-      ? forwardedFor.split(",")[0].trim()
-      : headersList.get("x-real-ip") || "127.0.0.1";
-
-    // Extract User-Agent
-    const userAgent = headersList.get("user-agent") || "unknown";
+    const ipAddress = extractClientIp(headersList);
+    const userAgent = (headersList.get("user-agent") || "unknown").slice(0, 500);
 
     const supabaseAdmin = createAdminClient();
 

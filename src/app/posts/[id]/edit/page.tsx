@@ -15,9 +15,11 @@ interface PostEditPageProps {
 
 export default async function PostEditPage({ params }: PostEditPageProps) {
   const resolvedParams = await params;
-  const postId = Number(resolvedParams.id);
-
-  if (isNaN(postId)) {
+  if (!/^\d+$/.test(resolvedParams.id)) {
+    notFound();
+  }
+  const postId = Number.parseInt(resolvedParams.id, 10);
+  if (!Number.isSafeInteger(postId) || postId <= 0) {
     notFound();
   }
 
@@ -35,6 +37,7 @@ export default async function PostEditPage({ params }: PostEditPageProps) {
     .from("posts")
     .select("*")
     .eq("id", postId)
+    .is("deleted_at", null)
     .single();
 
   if (error || !post) {

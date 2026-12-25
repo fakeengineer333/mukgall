@@ -8,7 +8,6 @@ import {
   UserPlus,
   AlertCircle,
   Loader2,
-  Camera,
   MailCheck,
   RotateCcw,
   ArrowLeft,
@@ -27,7 +26,6 @@ import {
   AuthState,
 } from "@/app/actions/auth";
 import { createClient } from "@/lib/supabase/client";
-import { uploadImageToStorage } from "@/lib/storage";
 import { sanitizeRedirectPath } from "@/lib/urlSafety";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -58,9 +56,6 @@ export function SignupForm() {
   const [password, setPassword] = useState("");
   const [showPassword, setShowPassword] = useState(false);
   const [bio, setBio] = useState("");
-  const [avatarUrl, setAvatarUrl] = useState("");
-  const [uploadingAvatar, setUploadingAvatar] = useState(false);
-  const [avatarPreview, setAvatarPreview] = useState<string | null>(null);
 
   // Step override for returning from OTP view to signup view
   const [stepOverride, setStepOverride] = useState<"signup" | "otp" | null>(null);
@@ -110,25 +105,6 @@ export function SignupForm() {
       clearInterval(timer);
     };
   }, [isVerificationStep, redirectTo, router]);
-
-  const handleAvatarChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-
-    const previewUrl = URL.createObjectURL(file);
-    setAvatarPreview(previewUrl);
-
-    setUploadingAvatar(true);
-    const fileName = `temp-${Date.now()}-${file.name}`;
-    const { url, error } = await uploadImageToStorage("avatars", fileName, file);
-    setUploadingAvatar(false);
-
-    if (error) {
-      console.warn("Avatar upload notice:", error);
-    } else if (url) {
-      setAvatarUrl(url);
-    }
-  };
 
   const handleCheckUsername = () => {
     const trimmed = username.trim();
@@ -246,9 +222,6 @@ export function SignupForm() {
             </div>
 
             <input type="hidden" name="email" value={activeEmail} />
-            <input type="hidden" name="username" value={signupState?.username || username} />
-            <input type="hidden" name="bio" value={signupState?.bio || bio} />
-            <input type="hidden" name="avatar_url" value={signupState?.avatar_url || avatarUrl} />
             <input type="hidden" name="redirectTo" value={redirectTo} />
 
             {/* 8-digit OTP code input */}
@@ -331,42 +304,17 @@ export function SignupForm() {
             )}
 
             <input type="hidden" name="redirectTo" value={redirectTo} />
-            <input type="hidden" name="avatar_url" value={avatarUrl} />
 
-            {/* Avatar Picker */}
-            <div className="flex flex-col items-center justify-center space-y-2 pt-1 pb-2">
-              <div className="relative group cursor-pointer">
-                <Avatar
-                  src={avatarPreview || avatarUrl}
-                  fallbackText={username || "User"}
-                  size="lg"
-                  className="border-2 border-zinc-700"
-                />
-                <label
-                  htmlFor="avatar-upload"
-                  className="absolute inset-0 flex items-center justify-center rounded-full bg-black/50 opacity-0 group-hover:opacity-100 transition-opacity cursor-pointer text-white"
-                >
-                  {uploadingAvatar ? (
-                    <Loader2 className="h-5 w-5 animate-spin" />
-                  ) : (
-                    <Camera className="h-5 w-5" />
-                  )}
-                </label>
-                <input
-                  id="avatar-upload"
-                  type="file"
-                  accept="image/*"
-                  className="hidden"
-                  onChange={handleAvatarChange}
-                  disabled={isSignupPending || uploadingAvatar}
-                />
-              </div>
-              <label
-                htmlFor="avatar-upload"
-                className="text-[11px] text-zinc-400 cursor-pointer hover:text-zinc-200"
-              >
-                {uploadingAvatar ? "이미지 업로드 중..." : "프로필 사진 선택 (선택)"}
-              </label>
+            {/* Initial Avatar Preview (uploaded after authentication in MyPage) */}
+            <div className="flex flex-col items-center justify-center space-y-1.5 pt-1 pb-2">
+              <Avatar
+                fallbackText={username || "User"}
+                size="lg"
+                className="border-2 border-zinc-700"
+              />
+              <p className="text-[11px] text-zinc-400">
+                프로필 사진은 가입 완료 후 마이페이지에서 등록할 수 있습니다.
+              </p>
             </div>
 
             {/* Username */}
@@ -508,7 +456,6 @@ export function SignupForm() {
               className="w-full gap-2 shadow-lg shadow-blue-600/30 font-bold"
               disabled={
                 isSignupPending ||
-                uploadingAvatar ||
                 password.length < 6 ||
                 (usernameCheck !== null && !usernameCheck.available) ||
                 (emailCheck !== null && !emailCheck.available)

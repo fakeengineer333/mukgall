@@ -3,7 +3,8 @@
 import Link from "next/link";
 import useSWR from "swr";
 import { ExternalLink, Globe, ArrowRight } from "lucide-react";
-import { getLinkPreviewAction, LinkPreviewData } from "@/app/actions/linkPreview";
+import type { LinkPreviewData } from "@/app/actions/linkPreview";
+import { isSafeHttpUrl } from "@/lib/urlSafety";
 
 interface LinkPreviewCardProps {
   url: string;
@@ -14,13 +15,17 @@ interface LinkPreviewCardProps {
 
 const fetcher = async (targetUrl: string): Promise<LinkPreviewData | null> => {
   try {
-    const res = await fetch(`/api/og-preview?url=${encodeURIComponent(targetUrl)}`);
-    if (res.ok) {
-      const data = await res.json();
-      if (data) return data;
+    const res = await fetch(
+      `/api/og-preview?url=${encodeURIComponent(targetUrl)}`
+    );
+    if (!res.ok) {
+      return null;
     }
-  } catch {}
-  return getLinkPreviewAction(targetUrl);
+    const data = (await res.json()) as LinkPreviewData | null;
+    return data || null;
+  } catch {
+    return null;
+  }
 };
 
 export function LinkPreviewCard({
@@ -83,6 +88,9 @@ export function LinkPreviewCard({
   }
 
   const isInternal = preview.url.startsWith("/");
+  if (!isInternal && !isSafeHttpUrl(preview.url)) {
+    return null;
+  }
   const containerClass = `group my-1.5 block rounded-xl border shadow-sm transition-all overflow-hidden w-full ${
     compact ? "max-w-xs sm:max-w-sm" : "max-w-lg"
   } ${

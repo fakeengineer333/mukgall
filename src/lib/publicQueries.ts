@@ -101,17 +101,21 @@ export const getCachedPublicGalleryPage = unstable_cache(
         .gte("like_count", 3)
         .order("like_count", { ascending: false })
         .order("created_at", { ascending: false });
+    } else if (tab === "image") {
+      postsQuery = postsQuery
+        .not("image_urls", "eq", "{}")
+        .order("created_at", { ascending: false });
     } else {
-      if (tab === "image") {
-        postsQuery = postsQuery.not("image_urls", "eq", "{}");
-      }
-      postsQuery = postsQuery.order("created_at", { ascending: false });
+      // On "all" tab, exclude notices from regular paginated rows so notices are pinned only on page 1 without page 2+ duplicates
+      postsQuery = postsQuery
+        .eq("is_notice", false)
+        .order("created_at", { ascending: false });
     }
 
     postsQuery = postsQuery.range(from, to);
 
     const noticesPromise =
-      page === 1
+      page === 1 && tab === "all"
         ? supabase
             .from("posts")
             .select(

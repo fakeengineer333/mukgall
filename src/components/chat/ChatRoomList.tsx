@@ -8,13 +8,13 @@ import { ChatRoom, Profile } from "@/types";
 import { Avatar } from "@/components/ui/avatar";
 import { Badge } from "@/components/ui/badge";
 import { formatDate } from "@/lib/utils";
+import { resolveClientChatImageUrl } from "@/lib/storage";
 import { createClient } from "@/lib/supabase/client";
 import { useChat } from "@/providers/ChatProvider";
 
 interface ChatRoomItem extends ChatRoom {
   otherUser?: Profile | null;
   participantCount?: number;
-  unreadCount?: number;
 }
 
 interface ChatRoomListProps {
@@ -105,20 +105,27 @@ export function ChatRoomList({ rooms: initialRooms, currentUserId }: ChatRoomLis
           const updated = payload.new as ChatRoom;
           if (!updated || !updated.id) return;
 
-          setRooms((prev) =>
-            prev.map((r) =>
-              r.id === updated.id
-                ? {
-                    ...r,
-                    name: updated.name || r.name,
-                    avatar_url:
-                      updated.avatar_url !== undefined
-                        ? updated.avatar_url
-                        : r.avatar_url,
-                  }
-                : r
-            )
-          );
+          void (async () => {
+            const nextAvatar =
+              updated.avatar_url !== undefined
+                ? updated.avatar_url
+                  ? await resolveClientChatImageUrl(updated.avatar_url)
+                  : null
+                : undefined;
+
+            setRooms((prev) =>
+              prev.map((r) =>
+                r.id === updated.id
+                  ? {
+                      ...r,
+                      name: updated.name || r.name,
+                      avatar_url:
+                        nextAvatar !== undefined ? nextAvatar : r.avatar_url,
+                    }
+                  : r
+              )
+            );
+          })();
         }
       )
       .subscribe();
@@ -150,7 +157,9 @@ export function ChatRoomList({ rooms: initialRooms, currentUserId }: ChatRoomLis
     <div className="divide-y divide-zinc-200 dark:divide-zinc-800 rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900/90 shadow-xl overflow-hidden backdrop-blur-xl">
       {rooms.map((room) => {
         const isGroup = room.is_group;
-        const isSelfChat = !isGroup && (room.participantCount === 1 || room.otherUser?.id === currentUserId);
+        const isSelfChat =
+          Boolean(room.is_self) ||
+          (!isGroup && room.otherUser?.id === currentUserId);
         const displayName = isSelfChat
           ? room.otherUser?.username || "나"
           : isGroup
@@ -241,7 +250,7 @@ export function ChatRoomList({ rooms: initialRooms, currentUserId }: ChatRoomLis
                 const unreadNum =
                   unreadRoomsMap[room.id] !== undefined
                     ? unreadRoomsMap[room.id]
-                    : (room.unreadCount || 0);
+                    : room.unread_count || 0;
 
                 if (unreadNum > 0) {
                   return (

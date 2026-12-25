@@ -5,6 +5,7 @@ import Image from "next/image";
 import { Loader2, ChevronDown, CornerDownRight } from "lucide-react";
 import { Message, Profile } from "@/types";
 import { createClient } from "@/lib/supabase/client";
+import { resolveClientChatImageUrl } from "@/lib/storage";
 import { Avatar } from "@/components/ui/avatar";
 import { FormattedText } from "@/components/common/FormattedText";
 import { ImageViewerModal } from "@/components/common/ImageViewerModal";
@@ -249,9 +250,17 @@ export function ChatMessageList({
 
       if (latest && latest.length > 0) {
         const typedLatest = latest as unknown as (Message & { sender?: Profile | null })[];
+        const signedLatest = await Promise.all(
+          typedLatest.map(async (m) => ({
+            ...m,
+            image_url: m.image_url
+              ? await resolveClientChatImageUrl(m.image_url)
+              : null,
+          }))
+        );
         setMessages((prev) => {
           const existingIds = new Set(prev.map((m) => m.id));
-          const toAdd = typedLatest.filter((m) => !existingIds.has(m.id));
+          const toAdd = signedLatest.filter((m) => !existingIds.has(m.id));
           if (toAdd.length === 0) return prev;
           return [...prev, ...toAdd];
         });
@@ -338,12 +347,17 @@ export function ChatMessageList({
           const newMsg = payload.new as Message;
           if (!newMsg || !newMsg.id) return;
 
+          const resolvedImageUrl = newMsg.image_url
+            ? await resolveClientChatImageUrl(newMsg.image_url)
+            : null;
+
           const cachedSender = participantsRef.current.find(
             (p) => p.user_id === newMsg.sender_id
           );
           if (cachedSender && cachedSender.username) {
             addMessageSafely({
               ...newMsg,
+              image_url: resolvedImageUrl,
               sender: {
                 id: cachedSender.user_id,
                 username: cachedSender.username,
@@ -363,8 +377,13 @@ export function ChatMessageList({
             .eq("id", newMsg.id)
             .maybeSingle();
 
-          const toAdd = (fullMsg as unknown as Message & { sender?: Profile | null }) || newMsg;
-          addMessageSafely(toAdd);
+          const toAdd =
+            (fullMsg as unknown as Message & { sender?: Profile | null }) ||
+            newMsg;
+          addMessageSafely({
+            ...toAdd,
+            image_url: resolvedImageUrl,
+          });
         }
       )
       // 2. Real-time Read Receipt updates
@@ -377,8 +396,17 @@ export function ChatMessageList({
           filter: `room_id=eq.${roomId}`,
         },
         (payload) => {
-          const updated = payload.new as { user_id: string; last_read_at: string };
-          if (updated?.user_id && updated?.last_read_at) {
+          const updated = payload.new as {
+            user_id: string;
+            last_read_at: string;
+            left_at?: string | null;
+          };
+          if (!updated?.user_id) return;
+          if (updated.left_at) {
+            setParticipants((prev) =>
+              prev.filter((p) => p.user_id !== updated.user_id)
+            );
+          } else if (updated.last_read_at) {
             setParticipants((prev) =>
               prev.map((p) =>
                 p.user_id === updated.user_id

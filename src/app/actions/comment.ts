@@ -4,17 +4,26 @@ import { z } from "zod";
 import { revalidatePath, updateTag } from "next/cache";
 import { cookies, headers } from "next/headers";
 import { createClient } from "@/lib/supabase/server";
-import { createAdminClient } from "@/lib/supabase/admin";
+import { createAdminClient, isServiceRoleConfigured } from "@/lib/supabase/admin";
 import { recordAuditLog } from "@/lib/audit";
 import { checkRateLimit } from "@/lib/ratelimit";
-import { hashClientFingerprint } from "@/lib/ssrfGuard";
+import { extractClientIp, hashClientIpHmac } from "@/lib/ssrfGuard";
+import { isAllowedStorageImageUrl } from "@/lib/urlSafety";
 import { POSTS_LIST_TAG } from "@/lib/publicQueries";
 
+const LIKED_COMMENTS_COOKIE = "mukgall_liked_comments";
+const MAX_LIKED_COOKIE_IDS = 40;
+
 const commentSchema = z.object({
-  content: z
+  content: z.string().max(1000, "댓글은 최대 1,000자까지 작성 가능합니다."),
+  image_url: z
     .string()
-    .max(1000, "댓글은 최대 1,000자까지 작성 가능합니다."),
-  image_url: z.string().nullable().optional(),
+    .refine(
+      (u) => isAllowedStorageImageUrl(u, ["gallery-images"]),
+      "허용되지 않은 댓글 이미지 주소입니다."
+    )
+    .nullable()
+    .optional(),
 });
 
 export interface CommentState {
@@ -22,11 +31,24 @@ export interface CommentState {
   success?: boolean;
 }
 
+function parseLikedIdsCookie(raw: string | undefined): number[] {
+  if (!raw) return [];
+  return raw
+    .split(",")
+    .map((s) => Number.parseInt(s, 10))
+    .filter((n) => Number.isSafeInteger(n) && n > 0)
+    .slice(-MAX_LIKED_COOKIE_IDS);
+}
+
 export async function createCommentAction(
   postId: number,
   prevState: CommentState,
   formData: FormData
 ): Promise<CommentState> {
+  if (!Number.isSafeInteger(postId) || postId <= 0) {
+    return { error: "유효하지 않은 게시글입니다." };
+  }
+
   const supabase = await createClient();
   const {
     data: { user },
@@ -36,31 +58,51 @@ export async function createCommentAction(
     return { error: "댓글 작성을 위해 로그인이 필요합니다." };
   }
 
-  // Rate Limiting: max 15 comments per minute
-  const rateLimitResult = await checkRateLimit(`comment_create:${user.id}`, 15, 60);
+  const rateLimitResult = await checkRateLimit(
+    `comment_create:${user.id}`,
+    15,
+    60
+  );
   if (!rateLimitResult.success) {
-    return { error: "댓글 작성 요청이 너무 많습니다. 잠시 후 다시 작성해주세요." };
+    return {
+      error: "댓글 작성 요청이 너무 많습니다. 잠시 후 다시 작성해주세요.",
+    };
   }
 
   const content = ((formData.get("content") as string) || "").trim();
   const imageUrlRaw = (formData.get("image_url") as string) || null;
-  const imageUrl = imageUrlRaw && imageUrlRaw.trim() ? imageUrlRaw.trim() : null;
+  const imageUrl =
+    imageUrlRaw && imageUrlRaw.trim() ? imageUrlRaw.trim() : null;
 
   if (!content && !imageUrl) {
     return { error: "댓글 내용이나 이미지를 입력해주세요." };
   }
 
   const validated = commentSchema.safeParse({ content, image_url: imageUrl });
-
   if (!validated.success) {
-    return { error: validated.error.issues[0]?.message || "입력값이 올바르지 않습니다." };
+    return {
+      error:
+        validated.error.issues[0]?.message || "입력값이 올바르지 않습니다.",
+    };
+  }
+
+  // Ensure target post exists and is not soft-deleted
+  const { data: targetPost } = await supabase
+    .from("posts")
+    .select("id")
+    .eq("id", postId)
+    .is("deleted_at", null)
+    .maybeSingle();
+
+  if (!targetPost) {
+    return { error: "삭제되었거나 존재하지 않는 게시글입니다." };
   }
 
   const insertPayload = {
     post_id: postId,
     author_id: user.id,
-    content,
-    image_url: imageUrl,
+    content: validated.data.content,
+    image_url: validated.data.image_url ?? null,
     like_count: 0,
   };
 
@@ -71,28 +113,9 @@ export async function createCommentAction(
     .single();
 
   if (error || !newComment) {
-    const adminClient = createAdminClient();
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const { data: fbComment, error: adminErr } = await (adminClient.from("comments") as any)
-      .insert(insertPayload)
-      .select()
-      .single();
-
-    if (adminErr || !fbComment) {
-      return { error: `댓글 작성 실패: ${adminErr?.message || error?.message}` };
-    }
-
-    await recordAuditLog({
-      actorId: user.id,
-      action: "COMMENT_CREATE",
-      targetType: "comments",
-      targetId: String(fbComment.id),
-      metadata: { postId, contentPreview: content.slice(0, 50), hasImage: Boolean(imageUrl) },
-    });
-
-    updateTag(POSTS_LIST_TAG);
-    revalidatePath(`/posts/${postId}`);
-    return { success: true, error: null };
+    return {
+      error: `댓글 작성 실패: ${error?.message || "알 수 없는 오류"}`,
+    };
   }
 
   await recordAuditLog({
@@ -100,7 +123,11 @@ export async function createCommentAction(
     action: "COMMENT_CREATE",
     targetType: "comments",
     targetId: String(newComment.id),
-    metadata: { postId, contentPreview: content.slice(0, 50), hasImage: Boolean(imageUrl) },
+    metadata: {
+      postId,
+      contentPreview: validated.data.content.slice(0, 50),
+      hasImage: Boolean(validated.data.image_url),
+    },
   });
 
   updateTag(POSTS_LIST_TAG);
@@ -113,38 +140,51 @@ export async function recommendCommentAction(
   postId: number
 ): Promise<{ success: boolean; error?: string; newLikeCount?: number }> {
   try {
-    const cookieStore = await cookies();
-    const cookieKey = `recommended_comment_${commentId}`;
+    if (
+      !Number.isSafeInteger(commentId) ||
+      commentId <= 0 ||
+      !Number.isSafeInteger(postId) ||
+      postId <= 0
+    ) {
+      return { success: false, error: "유효하지 않은 댓글입니다." };
+    }
 
-    if (cookieStore.get(cookieKey)) {
+    const cookieStore = await cookies();
+    const legacyCookieKey = `recommended_comment_${commentId}`;
+    const likedIds = parseLikedIdsCookie(
+      cookieStore.get(LIKED_COMMENTS_COOKIE)?.value
+    );
+
+    if (likedIds.includes(commentId) || cookieStore.get(legacyCookieKey)) {
+      if (cookieStore.get(legacyCookieKey)) {
+        cookieStore.delete(legacyCookieKey);
+      }
       return { success: false, error: "이미 추천한 댓글입니다." };
     }
 
     const headersList = await headers();
-    const forwardedFor = headersList.get("x-forwarded-for");
-    const clientIp = forwardedFor
-      ? forwardedFor.split(",")[0].trim()
-      : headersList.get("x-real-ip") || "127.0.0.1";
-    const userAgent = headersList.get("user-agent") || "";
-    const ipHash = hashClientFingerprint(clientIp, userAgent);
+    const clientIp = extractClientIp(headersList);
+    const ipHash = hashClientIpHmac(clientIp, "comment_like");
 
     const supabase = await createClient();
     const {
       data: { user },
     } = await supabase.auth.getUser();
 
-    // Rate limit: max 20 recommendations per minute per user or IP fingerprint
     const rateKey = user
       ? `recommend_comment:${user.id}`
       : `recommend_comment:ip:${ipHash}`;
     const rateLimit = await checkRateLimit(rateKey, 20, 60);
     if (!rateLimit.success) {
-      return { success: false, error: "추천 요청이 너무 빠릅니다. 잠시 후 다시 시도해주세요." };
+      return {
+        success: false,
+        error: "추천 요청이 너무 빠릅니다. 잠시 후 다시 시도해주세요.",
+      };
     }
 
-    // Call increment_comment_like RPC if available
+    const rpcClient = isServiceRoleConfigured() ? createAdminClient() : supabase;
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const { data: rpcRes, error: rpcErr } = await (supabase as any).rpc(
+    const { data: rpcRes, error: rpcErr } = await (rpcClient as any).rpc(
       "increment_comment_like",
       {
         p_comment_id: commentId,
@@ -153,73 +193,39 @@ export async function recommendCommentAction(
       }
     );
 
-    if (!rpcErr && rpcRes) {
-      const parsed = typeof rpcRes === "string" ? JSON.parse(rpcRes) : rpcRes;
-      if (!parsed.success) {
-        return { success: false, error: parsed.error || "추천할 수 없습니다." };
-      }
-      cookieStore.set(cookieKey, "true", {
-        maxAge: 60 * 60 * 24 * 30,
-        path: "/",
-        httpOnly: true,
-      });
-      revalidatePath(`/posts/${postId}`);
-      return { success: true, newLikeCount: parsed.new_like_count };
-    }
-
     if (rpcErr) {
       if (rpcErr.code === "23505") {
         return { success: false, error: "이미 추천한 댓글입니다." };
       }
-      const msgLower = rpcErr.message?.toLowerCase() || "";
-      const isMissingRpc =
-        rpcErr.code === "42883" ||
-        rpcErr.code === "PGRST202" ||
-        msgLower.includes("could not find the function") ||
-        msgLower.includes("does not exist");
-      if (!isMissingRpc) {
-        return { success: false, error: rpcErr.message || "추천 처리 중 오류가 발생했습니다." };
-      }
+      return {
+        success: false,
+        error: "추천 처리 중 오류가 발생했습니다.",
+      };
     }
 
-    const adminClient = createAdminClient();
-
-    // Fallback when increment_comment_like RPC is not yet deployed
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const { data: comment, error: fetchErr } = await (adminClient.from("comments") as any)
-      .select("id, author_id, like_count, deleted_at")
-      .eq("id", commentId)
-      .maybeSingle();
-
-    if (fetchErr || !comment || comment.deleted_at) {
-      return { success: false, error: "댓글을 찾을 수 없습니다." };
+    if (!rpcRes) {
+      return { success: false, error: "추천 처리 결과를 확인할 수 없습니다." };
     }
 
-    if (user && comment.author_id === user.id) {
-      return { success: false, error: "본인이 작성한 댓글은 추천할 수 없습니다." };
+    const parsed = typeof rpcRes === "string" ? JSON.parse(rpcRes) : rpcRes;
+    if (!parsed.success) {
+      return { success: false, error: parsed.error || "추천할 수 없습니다." };
     }
 
-    const currentLikes = comment.like_count || 0;
-    const nextLikes = currentLikes + 1;
-
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const { error: updateErr } = await (adminClient.from("comments") as any)
-      .update({ like_count: nextLikes })
-      .eq("id", commentId);
-
-    if (updateErr) {
-      return { success: false, error: updateErr.message };
-    }
-
-    // Set cookie to prevent duplicate recommendation (expires in 30 days)
-    cookieStore.set(cookieKey, "true", {
+    const nextIds = [
+      ...likedIds.filter((id) => id !== commentId),
+      commentId,
+    ].slice(-MAX_LIKED_COOKIE_IDS);
+    cookieStore.set(LIKED_COMMENTS_COOKIE, nextIds.join(","), {
       maxAge: 60 * 60 * 24 * 30,
       path: "/",
       httpOnly: true,
+      sameSite: "lax",
+      secure: process.env.NODE_ENV === "production",
     });
 
     revalidatePath(`/posts/${postId}`);
-    return { success: true, newLikeCount: nextLikes };
+    return { success: true, newLikeCount: parsed.new_like_count };
   } catch (err: unknown) {
     const message =
       err instanceof Error ? err.message : "추천 처리 중 오류가 발생했습니다.";
@@ -231,6 +237,15 @@ export async function deleteCommentAction(
   commentId: number,
   postId: number
 ): Promise<{ success: boolean; error?: string }> {
+  if (
+    !Number.isSafeInteger(commentId) ||
+    commentId <= 0 ||
+    !Number.isSafeInteger(postId) ||
+    postId <= 0
+  ) {
+    return { success: false, error: "유효하지 않은 요청입니다." };
+  }
+
   const supabase = await createClient();
   const {
     data: { user },
@@ -247,11 +262,10 @@ export async function deleteCommentAction(
     .single();
 
   const isAdmin = (profile as { role?: string } | null)?.role === "ADMIN";
-  const adminClient = createAdminClient();
+  const db = isServiceRoleConfigured() ? createAdminClient() : supabase;
 
-  // 1. Fetch comment to verify existence and ownership
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const { data: comment, error: fetchErr } = await (adminClient.from("comments") as any)
+  const { data: comment, error: fetchErr } = await (db.from("comments") as any)
     .select("id, author_id, deleted_at")
     .eq("id", commentId)
     .maybeSingle();
@@ -260,27 +274,24 @@ export async function deleteCommentAction(
     return { success: false, error: "댓글을 찾을 수 없습니다." };
   }
 
-  // 2. Permission check: Author or Admin
-  if (comment.author_id !== user.id && !isAdmin) {
-    return { success: false, error: "본인이 작성한 댓글만 삭제할 수 있습니다." };
+  if (comment.deleted_at !== null) {
+    return { success: false, error: "이미 삭제된 댓글입니다." };
   }
 
-  // 3. Soft Delete: set deleted_at = NOW()
+  if (comment.author_id !== user.id && !isAdmin) {
+    return {
+      success: false,
+      error: "본인이 작성한 댓글만 삭제할 수 있습니다.",
+    };
+  }
+
   const updateData = { deleted_at: new Date().toISOString() };
 
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  let { error: updateErr } = await (supabase.from("comments") as any)
+  const { error: updateErr } = await (supabase.from("comments") as any)
     .update(updateData)
-    .eq("id", commentId);
-
-  if (updateErr) {
-    // Fallback to adminClient
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const retryRes = await (adminClient.from("comments") as any)
-      .update(updateData)
-      .eq("id", commentId);
-    updateErr = retryRes.error;
-  }
+    .eq("id", commentId)
+    .is("deleted_at", null);
 
   if (updateErr) {
     return { success: false, error: `댓글 삭제 실패: ${updateErr.message}` };
@@ -303,6 +314,15 @@ export async function restoreCommentAction(
   commentId: number,
   postId: number
 ): Promise<{ success: boolean; error?: string }> {
+  if (
+    !Number.isSafeInteger(commentId) ||
+    commentId <= 0 ||
+    !Number.isSafeInteger(postId) ||
+    postId <= 0
+  ) {
+    return { success: false, error: "유효하지 않은 요청입니다." };
+  }
+
   const supabase = await createClient();
   const {
     data: { user },
@@ -323,15 +343,23 @@ export async function restoreCommentAction(
     return { success: false, error: "관리자만 댓글을 복구할 수 있습니다." };
   }
 
-  const adminClient = createAdminClient();
+  const db = isServiceRoleConfigured() ? createAdminClient() : supabase;
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const { error } = await (adminClient.from("comments") as any)
+  const { error } = await (db.from("comments") as any)
     .update({ deleted_at: null })
     .eq("id", commentId);
 
   if (error) {
     return { success: false, error: error.message };
   }
+
+  await recordAuditLog({
+    actorId: user.id,
+    action: "COMMENT_RESTORE",
+    targetType: "comments",
+    targetId: String(commentId),
+    metadata: { postId },
+  });
 
   updateTag(POSTS_LIST_TAG);
   revalidatePath(`/posts/${postId}`);

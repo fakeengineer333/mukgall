@@ -10,7 +10,9 @@ export type AuditAction =
   | "POST_RESTORE"
   | "COMMENT_CREATE"
   | "COMMENT_DELETE"
+  | "COMMENT_RESTORE"
   | "CHAT_ROOM_CREATE"
+  | "CHAT_ROOM_UPDATE"
   | "CHAT_ROOM_LEAVE"
   | "PROFILE_UPDATE";
 

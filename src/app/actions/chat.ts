@@ -5,7 +5,20 @@ import { createClient } from "@/lib/supabase/server";
 import { createAdminClient, isServiceRoleConfigured } from "@/lib/supabase/admin";
 import { recordAuditLog } from "@/lib/audit";
 import { checkRateLimit } from "@/lib/ratelimit";
+import { batchSignChatImageUrls } from "@/lib/postViews";
+import {
+  escapeLikePattern,
+  extractChatImagePath,
+  extractChatImageRoomId,
+  isAllowedStorageImageUrl,
+  isValidUuid,
+  toCanonicalChatImageUrl,
+} from "@/lib/urlSafety";
 import { Profile, Message, ChatRoom, Database } from "@/types";
+
+const MAX_CHAT_MESSAGE_LENGTH = 2000;
+const MAX_ROOM_NAME_LENGTH = 100;
+const MAX_INVITE_PARTICIPANTS = 50;
 
 export async function searchUsersAction(query: string): Promise<Profile[]> {
   const supabase = await createClient();
@@ -15,14 +28,17 @@ export async function searchUsersAction(query: string): Promise<Profile[]> {
 
   if (!user) return [];
 
-  const trimmed = query.trim();
+  const rateLimit = await checkRateLimit(`chat_search:${user.id}`, 30, 60);
+  if (!rateLimit.success) return [];
+
+  const trimmed = query.trim().slice(0, 50);
   if (!trimmed) return [];
 
-  // Search profiles matching username except current user
+  const escaped = escapeLikePattern(trimmed);
   const { data } = await supabase
     .from("profiles")
     .select("*")
-    .ilike("username", `%${trimmed}%`)
+    .ilike("username", `%${escaped}%`)
     .neq("id", user.id)
     .limit(10);
 
@@ -39,7 +55,11 @@ export async function createChatRoomAction({
   isGroup,
   targetUserIds,
   name,
-}: CreateChatRoomParams): Promise<{ success: boolean; roomId?: string; error?: string }> {
+}: CreateChatRoomParams): Promise<{
+  success: boolean;
+  roomId?: string;
+  error?: string;
+}> {
   const supabase = await createClient();
   const {
     data: { user },
@@ -49,178 +69,227 @@ export async function createChatRoomAction({
     return { success: false, error: "로그인이 필요합니다." };
   }
 
-  const isSelfChat = !isGroup && (targetUserIds.length === 0 || (targetUserIds.length === 1 && targetUserIds[0] === user.id));
-
-  if (!isSelfChat && targetUserIds.length === 0) {
-    return { success: false, error: "대화할 상대를 최소 1명 이상 선택해주세요." };
+  const rateLimit = await checkRateLimit(`chat_room_create:${user.id}`, 10, 60);
+  if (!rateLimit.success) {
+    return {
+      success: false,
+      error: "대화방 생성 요청이 너무 많습니다. 잠시 후 다시 시도해주세요.",
+    };
   }
 
-  // Get current user profile for system message
+  const cleanTargets = Array.from(
+    new Set(
+      (Array.isArray(targetUserIds) ? targetUserIds : []).filter(
+        (uid) => isValidUuid(uid) && uid !== user.id
+      )
+    )
+  );
+
+  if (cleanTargets.length > MAX_INVITE_PARTICIPANTS) {
+    return {
+      success: false,
+      error: `한 번에 초대할 수 있는 인원은 최대 ${MAX_INVITE_PARTICIPANTS}명입니다.`,
+    };
+  }
+
+  const isSelfChat = !isGroup && cleanTargets.length === 0;
+
+  if (isGroup && cleanTargets.length === 0) {
+    return {
+      success: false,
+      error: "대화할 상대를 최소 1명 이상 선택해주세요.",
+    };
+  }
+
   const { data: myProfile } = await supabase
     .from("profiles")
-    .select("*")
+    .select("username")
     .eq("id", user.id)
     .single();
 
-  const myUsername = (myProfile as unknown as Profile)?.username || "사용자";
+  const myUsername =
+    (myProfile as { username?: string } | null)?.username || "사용자";
 
-  // If self chat, check if user already has a self chat room
-  if (isSelfChat) {
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const { data: myRooms } = await (supabase.from("chat_participants") as any)
-      .select("room_id, chat_rooms!inner(is_group)")
-      .eq("user_id", user.id)
-      .is("left_at", null)
-      .eq("chat_rooms.is_group", false);
-
-    if (myRooms && myRooms.length > 0) {
-      const roomIds = (myRooms as { room_id: string }[]).map((r) => r.room_id);
-      const { data: activeParts } = await supabase
-        .from("chat_participants")
-        .select("room_id")
-        .in("room_id", roomIds)
-        .is("left_at", null);
-
-      const counts = new Map<string, number>();
-      for (const row of (activeParts || []) as { room_id: string }[]) {
-        counts.set(row.room_id, (counts.get(row.room_id) || 0) + 1);
-      }
-
-      const existingSelfRoomId = roomIds.find((rid) => counts.get(rid) === 1);
-      if (existingSelfRoomId) {
-        return { success: true, roomId: existingSelfRoomId };
-      }
-    }
-  } else if (!isGroup && targetUserIds.length === 1) {
-    // If 1:1 chat (not group and 1 target user), check if room already exists between these 2 users
-    const targetId = targetUserIds[0];
-
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const { data: myRooms } = await (supabase.from("chat_participants") as any)
-      .select("room_id, chat_rooms!inner(is_group)")
-      .eq("user_id", user.id)
-      .eq("chat_rooms.is_group", false);
-
-    if (myRooms && myRooms.length > 0) {
-      const roomIds = (myRooms as { room_id: string }[]).map((r) => r.room_id);
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      const { data: existingTarget } = await (supabase.from("chat_participants") as any)
-        .select("room_id")
-        .in("room_id", roomIds)
-        .eq("user_id", targetId)
-        .is("left_at", null)
-        .limit(1);
-
-      if (existingTarget && (existingTarget as { room_id: string }[]).length > 0) {
-        return { success: true, roomId: (existingTarget as { room_id: string }[])[0].room_id };
-      }
-    }
+  const trimmedName = name?.trim() || "";
+  if (trimmedName.length > MAX_ROOM_NAME_LENGTH) {
+    return {
+      success: false,
+      error: `대화방 이름은 최대 ${MAX_ROOM_NAME_LENGTH}자까지 가능합니다.`,
+    };
   }
 
   const roomName = isGroup
-    ? name?.trim() || `${myUsername}님의 그룹 대화방`
+    ? trimmedName || `${myUsername}님의 그룹 대화방`
     : null;
 
-  // 1. Try atomic create_chat_room RPC function (only if not self-chat)
-  if (!isSelfChat) {
-    try {
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      const { data: rpcRes, error: rpcErr } = await (supabase as any).rpc("create_chat_room", {
-        p_is_group: isGroup,
+  // 1. Primary path: atomic create_chat_room RPC (handles self-chat, 1:1 re-entry, and group creation)
+  try {
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const { data: rpcRes, error: rpcErr } = await (supabase as any).rpc(
+      "create_chat_room",
+      {
+        p_is_group: Boolean(isGroup),
         p_name: roomName,
-        p_participant_ids: targetUserIds,
-      });
-
-      if (!rpcErr && rpcRes) {
-        const parsed = typeof rpcRes === "string" ? JSON.parse(rpcRes) : rpcRes;
-        if (parsed.success && parsed.room_id) {
-          await recordAuditLog({
-            actorId: user.id,
-            action: "CHAT_ROOM_CREATE",
-            targetType: "chat_rooms",
-            targetId: parsed.room_id,
-            metadata: { isGroup, participantCount: targetUserIds.length + 1, roomName },
-          });
-
-          revalidatePath("/chat");
-          return { success: true, roomId: parsed.room_id };
-        }
+        p_participant_ids: cleanTargets,
       }
-    } catch (e) {
-      console.warn("[Chat] RPC create_chat_room notice:", e);
+    );
+
+    if (!rpcErr && rpcRes) {
+      const parsed = typeof rpcRes === "string" ? JSON.parse(rpcRes) : rpcRes;
+      if (parsed.success && parsed.room_id) {
+        await recordAuditLog({
+          actorId: user.id,
+          action: "CHAT_ROOM_CREATE",
+          targetType: "chat_rooms",
+          targetId: parsed.room_id,
+          metadata: {
+            isGroup: Boolean(isGroup),
+            isSelfChat,
+            participantCount: cleanTargets.length + 1,
+            roomName,
+          },
+        });
+
+        revalidatePath("/chat");
+        return { success: true, roomId: parsed.room_id };
+      }
+      if (parsed.error) {
+        return { success: false, error: parsed.error };
+      }
+    }
+  } catch (e) {
+    console.warn("[Chat] RPC create_chat_room notice:", e);
+  }
+
+  // 2. Fallback path when latest SQL migration is not yet applied
+  const adminClient = createAdminClient();
+  const activeClient = isServiceRoleConfigured() ? adminClient : supabase;
+
+  if (isSelfChat) {
+    // Only reuse rooms whose TOTAL participant rows (including departed) === 1
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const { data: myRooms } = await (activeClient.from("chat_participants") as any)
+      .select("room_id, left_at, chat_rooms!inner(is_group)")
+      .eq("user_id", user.id)
+      .eq("chat_rooms.is_group", false);
+
+    if (myRooms && myRooms.length > 0) {
+      const roomIds = (myRooms as { room_id: string }[]).map((r) => r.room_id);
+      const { data: allParts } = await activeClient
+        .from("chat_participants")
+        .select("room_id")
+        .in("room_id", roomIds);
+
+      const totalCounts = new Map<string, number>();
+      for (const row of (allParts || []) as { room_id: string }[]) {
+        totalCounts.set(row.room_id, (totalCounts.get(row.room_id) || 0) + 1);
+      }
+
+      const existingSelfRoomId = roomIds.find(
+        (rid) => totalCounts.get(rid) === 1
+      );
+      if (existingSelfRoomId) {
+        const myRow = (
+          myRooms as { room_id: string; left_at: string | null }[]
+        ).find((r) => r.room_id === existingSelfRoomId);
+        if (myRow?.left_at) {
+          const nowIso = new Date().toISOString();
+          // eslint-disable-next-line @typescript-eslint/no-explicit-any
+          await (activeClient.from("chat_participants") as any)
+            .update({ left_at: null, joined_at: nowIso, last_read_at: nowIso })
+            .eq("room_id", existingSelfRoomId)
+            .eq("user_id", user.id);
+        }
+        return { success: true, roomId: existingSelfRoomId };
+      }
+    }
+  } else if (!isGroup && cleanTargets.length === 1) {
+    const targetId = cleanTargets[0];
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const { data: myRooms } = await (activeClient.from("chat_participants") as any)
+      .select("room_id, left_at, chat_rooms!inner(is_group)")
+      .eq("user_id", user.id)
+      .eq("chat_rooms.is_group", false);
+
+    if (myRooms && myRooms.length > 0) {
+      const roomIds = (myRooms as { room_id: string }[]).map((r) => r.room_id);
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const { data: existingTarget } = await (activeClient.from("chat_participants") as any)
+        .select("room_id, left_at")
+        .in("room_id", roomIds)
+        .eq("user_id", targetId)
+        .limit(1);
+
+      if (
+        existingTarget &&
+        (existingTarget as { room_id: string; left_at: string | null }[]).length > 0
+      ) {
+        const matched = (
+          existingTarget as { room_id: string; left_at: string | null }[]
+        )[0];
+        const myRow = (
+          myRooms as { room_id: string; left_at: string | null }[]
+        ).find((r) => r.room_id === matched.room_id);
+        const nowIso = new Date().toISOString();
+
+        if (myRow?.left_at) {
+          // eslint-disable-next-line @typescript-eslint/no-explicit-any
+          await (activeClient.from("chat_participants") as any)
+            .update({ left_at: null, joined_at: nowIso, last_read_at: nowIso })
+            .eq("room_id", matched.room_id)
+            .eq("user_id", user.id);
+        }
+        if (matched.left_at) {
+          // eslint-disable-next-line @typescript-eslint/no-explicit-any
+          await (activeClient.from("chat_participants") as any)
+            .update({ left_at: null, joined_at: nowIso, last_read_at: nowIso })
+            .eq("room_id", matched.room_id)
+            .eq("user_id", targetId);
+        }
+
+        revalidatePath("/chat");
+        return { success: true, roomId: matched.room_id };
+      }
     }
   }
 
-  const adminClient = createAdminClient();
-  const insertClient = isServiceRoleConfigured() ? adminClient : supabase;
-
-  // 2. Direct client insert fallback / Self Chat creation
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  let { data: newRoom, error: roomErr } = await (insertClient.from("chat_rooms") as any)
+  const { data: newRoom, error: roomErr } = await (activeClient.from("chat_rooms") as any)
     .insert({
       name: roomName,
-      is_group: isGroup,
+      is_group: Boolean(isGroup),
       created_by: user.id,
     })
     .select()
     .single();
-
-  if (roomErr && insertClient !== adminClient) {
-    // Retry with adminClient
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const retryRes = await (adminClient.from("chat_rooms") as any)
-      .insert({
-        name: roomName,
-        is_group: isGroup,
-        created_by: user.id,
-      })
-      .select()
-      .single();
-    if (retryRes.data) {
-      newRoom = retryRes.data;
-      roomErr = null;
-    }
-  }
 
   if (roomErr || !newRoom) {
     return { success: false, error: `채팅방 생성 실패: ${roomErr?.message}` };
   }
 
   const roomId = newRoom.id;
-
-  // Add all participants (including creator)
-  const participantIds = isSelfChat ? [user.id] : Array.from(new Set([user.id, ...targetUserIds]));
+  const participantIds = isSelfChat ? [user.id] : [user.id, ...cleanTargets];
+  const nowIso = new Date().toISOString();
   const participantsToInsert = participantIds.map((uid) => ({
     room_id: roomId,
     user_id: uid,
-    joined_at: new Date().toISOString(),
-    last_read_at: new Date().toISOString(),
+    joined_at: nowIso,
+    last_read_at: nowIso,
   }));
-
-  const activeClient = isServiceRoleConfigured() ? adminClient : supabase;
 
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const { error: partErr } = await (activeClient.from("chat_participants") as any).insert(participantsToInsert);
-  if (partErr && activeClient !== adminClient) {
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    await (adminClient.from("chat_participants") as any).insert(participantsToInsert);
+  if (partErr) {
+    return { success: false, error: `참여자 등록 실패: ${partErr.message}` };
   }
 
-  // Send initial system message
   const systemContent = isSelfChat
     ? "나와의 채팅방이 생성되었습니다."
     : isGroup
     ? `${myUsername}님이 단체 대화방을 개설했습니다.`
-    : `대화가 시작되었습니다.`;
+    : "대화가 시작되었습니다.";
 
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const { error: msgErr } = await (activeClient.from("messages") as any).insert({
-    room_id: roomId,
-    sender_id: user.id,
-    content: systemContent,
-    message_type: "SYSTEM",
-  });
-  if (msgErr && activeClient !== adminClient) {
+  if (isServiceRoleConfigured()) {
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     await (adminClient.from("messages") as any).insert({
       room_id: roomId,
@@ -230,13 +299,17 @@ export async function createChatRoomAction({
     });
   }
 
-  // Record audit log
   await recordAuditLog({
     actorId: user.id,
     action: "CHAT_ROOM_CREATE",
     targetType: "chat_rooms",
     targetId: roomId,
-    metadata: { isGroup, isSelfChat, participantCount: participantIds.length, roomName },
+    metadata: {
+      isGroup: Boolean(isGroup),
+      isSelfChat,
+      participantCount: participantIds.length,
+      roomName,
+    },
   });
 
   revalidatePath("/chat");
@@ -260,6 +333,15 @@ export async function sendMessageAction({
   error?: string;
   message?: Message & { sender?: Profile | null };
 }> {
+  if (!isValidUuid(roomId)) {
+    return { success: false, error: "유효하지 않은 대화방입니다." };
+  }
+
+  // Runtime enforcement: prevent spoofing SYSTEM messages
+  if (messageType !== "TEXT" && messageType !== "IMAGE") {
+    return { success: false, error: "허용되지 않은 메시지 유형입니다." };
+  }
+
   const supabase = await createClient();
   const {
     data: { user },
@@ -269,21 +351,43 @@ export async function sendMessageAction({
     return { success: false, error: "로그인이 필요합니다." };
   }
 
-  if (messageType === "TEXT" && (!content || !content.trim())) {
+  const trimmedContent = content?.trim() || "";
+  if (trimmedContent.length > MAX_CHAT_MESSAGE_LENGTH) {
+    return {
+      success: false,
+      error: `메시지는 최대 ${MAX_CHAT_MESSAGE_LENGTH}자까지 입력 가능합니다.`,
+    };
+  }
+
+  if (messageType === "TEXT" && !trimmedContent) {
     return { success: false, error: "메시지 내용을 입력해주세요." };
   }
 
-  if (messageType === "IMAGE" && !imageUrl) {
-    return { success: false, error: "이미지 URL이 유효하지 않습니다." };
+  let canonicalImageUrl: string | null = null;
+  if (messageType === "IMAGE") {
+    if (!imageUrl || !isAllowedStorageImageUrl(imageUrl, ["chat-images"])) {
+      return { success: false, error: "허용되지 않은 이미지 주소입니다." };
+    }
+    const objectPath = extractChatImagePath(imageUrl);
+    const imageRoomId = extractChatImageRoomId(objectPath);
+    if (
+      !objectPath ||
+      !imageRoomId ||
+      imageRoomId.toLowerCase() !== roomId.toLowerCase()
+    ) {
+      return {
+        success: false,
+        error: "해당 대화방에 업로드된 이미지만 전송할 수 있습니다.",
+      };
+    }
+    canonicalImageUrl = toCanonicalChatImageUrl(objectPath);
   }
 
-  // Rate Limiting (Max 30 messages per minute)
   const rateLimitResult = await checkRateLimit(`chat_msg:${user.id}`, 30, 60);
   if (!rateLimitResult.success) {
     return { success: false, error: "메시지 전송 요청이 너무 빠릅니다." };
   }
 
-  // Verify participant
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const { data: participant } = await (supabase.from("chat_participants") as any)
     .select("left_at")
@@ -298,8 +402,8 @@ export async function sendMessageAction({
   const messageData = {
     room_id: roomId,
     sender_id: user.id,
-    content: content?.trim() || null,
-    image_url: imageUrl || null,
+    content: trimmedContent || null,
+    image_url: canonicalImageUrl,
     message_type: messageType,
   };
 
@@ -309,23 +413,38 @@ export async function sendMessageAction({
     .select("*, sender:profiles(*)")
     .single();
 
-  if (error) {
-    return { success: false, error: error.message };
+  if (error || !insertedMsg) {
+    return {
+      success: false,
+      error: error?.message || "메시지 전송에 실패했습니다.",
+    };
   }
 
-  // Update sender's last_read_at
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   await (supabase.from("chat_participants") as any)
     .update({ last_read_at: new Date().toISOString() })
     .eq("room_id", roomId)
     .eq("user_id", user.id);
 
-  return { success: true, message: insertedMsg };
+  const typedMsg = insertedMsg as Message & { sender?: Profile | null };
+  if (typedMsg.image_url) {
+    const signedMap = await batchSignChatImageUrls(supabase, [
+      typedMsg.image_url,
+    ]);
+    typedMsg.image_url =
+      signedMap.get(typedMsg.image_url) || imageUrl || typedMsg.image_url;
+  }
+
+  return { success: true, message: typedMsg };
 }
 
 export async function leaveChatRoomAction(
   roomId: string
 ): Promise<{ success: boolean; error?: string }> {
+  if (!isValidUuid(roomId)) {
+    return { success: false, error: "유효하지 않은 대화방입니다." };
+  }
+
   const supabase = await createClient();
   const {
     data: { user },
@@ -335,7 +454,37 @@ export async function leaveChatRoomAction(
     return { success: false, error: "로그인이 필요합니다." };
   }
 
-  // Verify user is currently an active participant before inserting system message
+  // 1. Atomic leave_chat_room RPC
+  try {
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const { data: rpcRes, error: rpcErr } = await (supabase as any).rpc(
+      "leave_chat_room",
+      { p_room_id: roomId }
+    );
+    if (!rpcErr && rpcRes) {
+      const parsed = typeof rpcRes === "string" ? JSON.parse(rpcRes) : rpcRes;
+      if (!parsed.success) {
+        return {
+          success: false,
+          error: parsed.error || "대화방 나가기에 실패했습니다.",
+        };
+      }
+
+      await recordAuditLog({
+        actorId: user.id,
+        action: "CHAT_ROOM_LEAVE",
+        targetType: "chat_rooms",
+        targetId: roomId,
+      });
+
+      revalidatePath("/chat");
+      return { success: true };
+    }
+  } catch (e) {
+    console.warn("[Chat] RPC leave_chat_room notice:", e);
+  }
+
+  // 2. Fallback if leave_chat_room RPC is not yet deployed
   const { data: myPart } = await supabase
     .from("chat_participants")
     .select("left_at")
@@ -354,18 +503,20 @@ export async function leaveChatRoomAction(
     .eq("id", user.id)
     .single();
 
-  const username = (profile as { username?: string } | null)?.username || "사용자";
+  const username =
+    (profile as { username?: string } | null)?.username || "사용자";
 
-  // Send system message while user is still an active participant (passes RLS)
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  await (supabase.from("messages") as any).insert({
-    room_id: roomId,
-    sender_id: user.id,
-    content: `${username}님이 대화방을 나갔습니다.`,
-    message_type: "SYSTEM",
-  });
+  if (isServiceRoleConfigured()) {
+    const adminClient = createAdminClient();
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    await (adminClient.from("messages") as any).insert({
+      room_id: roomId,
+      sender_id: user.id,
+      content: `${username}님이 대화방을 나갔습니다.`,
+      message_type: "SYSTEM",
+    });
+  }
 
-  // Mark left_at after posting system message
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const { error } = await (supabase.from("chat_participants") as any)
     .update({ left_at: new Date().toISOString() })
@@ -376,7 +527,6 @@ export async function leaveChatRoomAction(
     return { success: false, error: error.message };
   }
 
-  // Record audit log
   await recordAuditLog({
     actorId: user.id,
     action: "CHAT_ROOM_LEAVE",
@@ -390,6 +540,7 @@ export async function leaveChatRoomAction(
 
 export async function updateLastReadAction(roomId: string): Promise<void> {
   try {
+    if (!isValidUuid(roomId)) return;
     const supabase = await createClient();
     const {
       data: { user },
@@ -401,7 +552,8 @@ export async function updateLastReadAction(roomId: string): Promise<void> {
     await (supabase.from("chat_participants") as any)
       .update({ last_read_at: new Date().toISOString() })
       .eq("room_id", roomId)
-      .eq("user_id", user.id);
+      .eq("user_id", user.id)
+      .is("left_at", null);
   } catch (err) {
     console.warn("[Chat] Update last read failed:", err);
   }
@@ -416,6 +568,10 @@ export async function updateChatRoomAction({
   name: string;
   avatarUrl?: string | null;
 }): Promise<{ success: boolean; error?: string }> {
+  if (!isValidUuid(roomId)) {
+    return { success: false, error: "유효하지 않은 대화방입니다." };
+  }
+
   const supabase = await createClient();
   const {
     data: { user },
@@ -425,38 +581,89 @@ export async function updateChatRoomAction({
     return { success: false, error: "로그인이 필요합니다." };
   }
 
-  // Verify creator
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const { data: room, error: fetchErr } = await (supabase.from("chat_rooms") as any)
-    .select("created_by, is_group")
-    .eq("id", roomId)
-    .single();
-
-  if (fetchErr || !room) {
-    return { success: false, error: "대화방을 찾을 수 없습니다." };
-  }
-
-  if (room.created_by !== user.id) {
-    return { success: false, error: "방장만 대화방 설정을 변경할 수 있습니다." };
+  const rateLimit = await checkRateLimit(`chat_room_update:${user.id}`, 10, 60);
+  if (!rateLimit.success) {
+    return {
+      success: false,
+      error: "설정 변경 요청이 너무 많습니다. 잠시 후 다시 시도해주세요.",
+    };
   }
 
   const trimmedName = name.trim();
-  if (!trimmedName) {
-    return { success: false, error: "대화방 이름을 입력해주세요." };
+  if (!trimmedName || trimmedName.length > MAX_ROOM_NAME_LENGTH) {
+    return {
+      success: false,
+      error: `대화방 이름은 1자 이상 ${MAX_ROOM_NAME_LENGTH}자 이하로 입력해주세요.`,
+    };
   }
 
-  // 1. Try atomic update_chat_room RPC function (Bypasses RLS UPDATE restrictions)
+  let canonicalAvatarUrl: string | null = null;
+  if (avatarUrl && avatarUrl.trim()) {
+    if (!isAllowedStorageImageUrl(avatarUrl, ["chat-images"])) {
+      return { success: false, error: "허용되지 않은 대표 이미지 주소입니다." };
+    }
+    const objectPath = extractChatImagePath(avatarUrl);
+    const imageRoomId = extractChatImageRoomId(objectPath);
+    if (
+      !objectPath ||
+      !imageRoomId ||
+      imageRoomId.toLowerCase() !== roomId.toLowerCase()
+    ) {
+      return {
+        success: false,
+        error: "해당 대화방의 이미지만 대표 이미지로 지정할 수 있습니다.",
+      };
+    }
+    canonicalAvatarUrl = toCanonicalChatImageUrl(objectPath);
+  }
+
+  // Verify room is group, user is creator, and user has not left the room
+  const [{ data: room, error: fetchErr }, { data: myPart }] = await Promise.all(
+    [
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      (supabase.from("chat_rooms") as any)
+        .select("created_by, is_group")
+        .eq("id", roomId)
+        .maybeSingle(),
+      supabase
+        .from("chat_participants")
+        .select("left_at")
+        .eq("room_id", roomId)
+        .eq("user_id", user.id)
+        .maybeSingle(),
+    ]
+  );
+
+  const partRow = myPart as { left_at: string | null } | null;
+  if (fetchErr || !room || !partRow || partRow.left_at !== null) {
+    return { success: false, error: "대화방을 찾을 수 없거나 참여 중이 아닙니다." };
+  }
+
+  if (!room.is_group || room.created_by !== user.id) {
+    return { success: false, error: "그룹 대화방의 방장만 설정을 변경할 수 있습니다." };
+  }
+
   try {
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const { data: rpcRes, error: rpcErr } = await (supabase as any).rpc("update_chat_room", {
-      p_room_id: roomId,
-      p_name: trimmedName,
-      p_avatar_url: avatarUrl || null,
-    });
+    const { data: rpcRes, error: rpcErr } = await (supabase as any).rpc(
+      "update_chat_room",
+      {
+        p_room_id: roomId,
+        p_name: trimmedName,
+        p_avatar_url: canonicalAvatarUrl,
+      }
+    );
 
     if (!rpcErr && rpcRes) {
       const parsed = typeof rpcRes === "string" ? JSON.parse(rpcRes) : rpcRes;
       if (parsed.success) {
+        await recordAuditLog({
+          actorId: user.id,
+          action: "CHAT_ROOM_UPDATE",
+          targetType: "chat_rooms",
+          targetId: roomId,
+          metadata: { name: trimmedName, hasAvatar: Boolean(canonicalAvatarUrl) },
+        });
         revalidatePath(`/chat/${roomId}`);
         revalidatePath("/chat");
         return { success: true };
@@ -469,43 +676,43 @@ export async function updateChatRoomAction({
     console.warn("[updateChatRoom] RPC notice:", e);
   }
 
-  // 2. Direct client update fallback
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  let { error: updateErr } = await (supabase.from("chat_rooms") as any)
+  const { error: updateErr } = await (supabase.from("chat_rooms") as any)
     .update({
       name: trimmedName,
-      avatar_url: avatarUrl || null,
+      avatar_url: canonicalAvatarUrl,
     })
     .eq("id", roomId);
-
-  if (updateErr && updateErr.message.includes("avatar_url")) {
-    // Fallback: update room name only
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const fallbackRes = await (supabase.from("chat_rooms") as any)
-      .update({ name: trimmedName })
-      .eq("id", roomId);
-    updateErr = fallbackRes.error;
-  }
 
   if (updateErr) {
     return { success: false, error: updateErr.message };
   }
 
-  // Get updater username for system message
-  const { data: profile } = await supabase
-    .from("profiles")
-    .select("username")
-    .eq("id", user.id)
-    .single();
+  if (isServiceRoleConfigured()) {
+    const { data: profile } = await supabase
+      .from("profiles")
+      .select("username")
+      .eq("id", user.id)
+      .single();
 
-  const updaterName = (profile as { username?: string } | null)?.username || "방장";
+    const updaterName =
+      (profile as { username?: string } | null)?.username || "방장";
+    const adminClient = createAdminClient();
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    await (adminClient.from("messages") as any).insert({
+      room_id: roomId,
+      sender_id: user.id,
+      content: `${updaterName}님이 대화방 정보를 변경했습니다.`,
+      message_type: "SYSTEM",
+    });
+  }
 
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  await (supabase.from("messages") as any).insert({
-    room_id: roomId,
-    sender_id: user.id,
-    content: `${updaterName}님이 대화방 정보를 변경했습니다.`,
-    message_type: "SYSTEM",
+  await recordAuditLog({
+    actorId: user.id,
+    action: "CHAT_ROOM_UPDATE",
+    targetType: "chat_rooms",
+    targetId: roomId,
+    metadata: { name: trimmedName, hasAvatar: Boolean(canonicalAvatarUrl) },
   });
 
   revalidatePath(`/chat/${roomId}`);
@@ -522,6 +729,12 @@ export async function fetchOlderMessagesAction({
   beforeTimestamp: string;
   limit?: number;
 }): Promise<(Message & { sender?: Profile | null })[]> {
+  if (!isValidUuid(roomId) || !beforeTimestamp) return [];
+
+  const boundedLimit = Number.isFinite(limit)
+    ? Math.min(Math.max(1, Math.trunc(limit)), 50)
+    : 30;
+
   const supabase = await createClient();
   const {
     data: { user },
@@ -529,26 +742,42 @@ export async function fetchOlderMessagesAction({
 
   if (!user) return [];
 
-  // Fetch participant joined_at
+  // Fail closed if user is not an active participant
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const { data: myPart } = await (supabase.from("chat_participants") as any)
-    .select("joined_at")
+    .select("joined_at, left_at")
     .eq("room_id", roomId)
     .eq("user_id", user.id)
-    .single();
+    .maybeSingle();
 
-  const joinedAt = myPart?.joined_at || "1970-01-01T00:00:00Z";
+  if (!myPart || myPart.left_at !== null || !myPart.joined_at) {
+    return [];
+  }
 
   const { data } = await supabase
     .from("messages")
     .select("*, sender:profiles(*)")
     .eq("room_id", roomId)
     .lt("created_at", beforeTimestamp)
-    .gte("created_at", joinedAt)
+    .gte("created_at", myPart.joined_at)
     .order("created_at", { ascending: false })
-    .limit(limit);
+    .limit(boundedLimit);
 
-  return ((data || []) as unknown as (Message & { sender?: Profile | null })[]).reverse();
+  const ordered = (
+    (data || []) as unknown as (Message & { sender?: Profile | null })[]
+  ).reverse();
+
+  const signedMap = await batchSignChatImageUrls(
+    supabase,
+    ordered.map((m) => m.image_url)
+  );
+
+  return ordered.map((m) => ({
+    ...m,
+    image_url: m.image_url
+      ? signedMap.get(m.image_url) || m.image_url
+      : null,
+  }));
 }
 
 interface ParticipantWithProfile {
@@ -591,6 +820,8 @@ export async function fetchUserChatRoomsAction(): Promise<ChatRoom[]> {
 
   const roomIds = myParticipations.map((p) => p.room_id);
 
+  // Note: allPartsRes intentionally includes departed rows so a 1:1 room whose partner left
+  // never loses its partner profile or gets misclassified as a self-chat room.
   const [roomsRes, allPartsRes, summaryRes] = await Promise.all([
     supabase
       .from("chat_rooms")
@@ -600,8 +831,7 @@ export async function fetchUserChatRoomsAction(): Promise<ChatRoom[]> {
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     (supabase.from("chat_participants") as any)
       .select("room_id, user_id, joined_at, left_at, profile:profiles(*)")
-      .in("room_id", roomIds)
-      .is("left_at", null),
+      .in("room_id", roomIds),
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     (supabase as any).rpc("get_user_chat_rooms_summary"),
   ]);
@@ -609,13 +839,17 @@ export async function fetchUserChatRoomsAction(): Promise<ChatRoom[]> {
   const roomsData = (roomsRes.data || []) as unknown as ChatRoom[];
   const allParticipants = (allPartsRes.data || []) as ParticipantWithProfile[];
 
+  const signedAvatarMap = await batchSignChatImageUrls(
+    supabase,
+    roomsData.map((r) => r.avatar_url)
+  );
+
   const summaryMap = new Map<string, ChatRoomSummaryRow>();
   if (!summaryRes.error && Array.isArray(summaryRes.data)) {
     for (const row of summaryRes.data as ChatRoomSummaryRow[]) {
       summaryMap.set(row.room_id, row);
     }
   } else {
-    // Fallback when RPC is not yet deployed: bounded per-room summary queries
     const fallbackSummaries = await Promise.all(
       myParticipations.map(async (part): Promise<ChatRoomSummaryRow> => {
         const joinedAt = part.joined_at || "1970-01-01T00:00:00Z";
@@ -654,19 +888,37 @@ export async function fetchUserChatRoomsAction(): Promise<ChatRoom[]> {
 
   return roomsData
     .map((room) => {
-      const roomParticipants = allParticipants.filter((p) => p.room_id === room.id);
-      const otherParticipant = roomParticipants.find((p) => p.user_id !== user.id);
+      const roomAllParticipants = allParticipants.filter(
+        (p) => p.room_id === room.id
+      );
+      const roomActiveParticipants = roomAllParticipants.filter(
+        (p) => p.left_at === null
+      );
+      const otherParticipant = roomAllParticipants.find(
+        (p) => p.user_id !== user.id
+      );
       const isSelfChat =
-        !room.is_group && (roomParticipants.length === 1 || !otherParticipant);
+        Boolean(room.is_self) ||
+        (!room.is_group &&
+          roomAllParticipants.length === 1 &&
+          !otherParticipant);
       const myProfileObj =
-        roomParticipants.find((p) => p.user_id === user.id)?.profile || null;
+        roomAllParticipants.find((p) => p.user_id === user.id)?.profile || null;
       const summary = summaryMap.get(room.id);
+
+      const signedAvatar = room.avatar_url
+        ? signedAvatarMap.get(room.avatar_url) || room.avatar_url
+        : null;
 
       return {
         ...room,
+        is_self: isSelfChat,
+        avatar_url: signedAvatar,
         name: isSelfChat ? myProfileObj?.username || "나" : room.name,
-        otherUser: isSelfChat ? myProfileObj : otherParticipant?.profile || null,
-        participantCount: roomParticipants.length,
+        otherUser: isSelfChat
+          ? myProfileObj
+          : otherParticipant?.profile || null,
+        participantCount: roomActiveParticipants.length,
         last_message: summary?.last_message || null,
         unread_count: isSelfChat ? 0 : summary?.unread_count || 0,
       };

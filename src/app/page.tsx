@@ -4,7 +4,11 @@ import { getAuthProfile, getAuthUser } from "@/lib/auth";
 import { fetchUserChatRoomsAction } from "@/app/actions/chat";
 import { fetchUserActivityAction } from "@/app/actions/post";
 import { HomeTabContainer } from "@/components/home/HomeTabContainer";
-import { parsePositiveInt, sanitizePostgrestFilterValue } from "@/lib/urlSafety";
+import {
+  escapeLikePattern,
+  parsePositiveInt,
+  sanitizePostgrestFilterValue,
+} from "@/lib/urlSafety";
 import {
   formatPostRows,
   getCachedPublicGalleryPage,
@@ -43,10 +47,11 @@ export async function generateMetadata({
 }
 
 const PAGE_SIZE = 15;
+const MAX_PAGE = 1000;
 
 export default async function HomePage({ searchParams }: HomePageProps) {
   const resolvedSearchParams = await searchParams;
-  const page = parsePositiveInt(resolvedSearchParams.page, 1);
+  const page = parsePositiveInt(resolvedSearchParams.page, 1, MAX_PAGE);
   const tab = resolvedSearchParams.tab || "all";
   const search = resolvedSearchParams.search || "";
   const type = resolvedSearchParams.type || "all";
@@ -65,6 +70,11 @@ export default async function HomePage({ searchParams }: HomePageProps) {
 
   const isAdmin = userProfile?.role === "ADMIN";
   const sanitizedSearch = sanitizePostgrestFilterValue(search);
+  const escapedSearch = sanitizedSearch
+    ? escapeLikePattern(sanitizedSearch)
+    : "";
+  const shouldPinNotices = tab === "all" && !sanitizedSearch;
+
   const canUsePublicCache =
     !isAdmin &&
     !sanitizedSearch &&
@@ -89,18 +99,21 @@ export default async function HomePage({ searchParams }: HomePageProps) {
           postsQuery = postsQuery.gte("like_count", 3);
         } else if (tab === "image") {
           postsQuery = postsQuery.not("image_urls", "eq", "{}");
+        } else if (shouldPinNotices) {
+          postsQuery = postsQuery.eq("is_notice", false);
         }
 
-        if (sanitizedSearch) {
+        if (escapedSearch) {
           if (type === "title") {
-            postsQuery = postsQuery.ilike("title", `%${sanitizedSearch}%`);
+            postsQuery = postsQuery.ilike("title", `%${escapedSearch}%`);
           } else if (type === "content") {
-            postsQuery = postsQuery.ilike("content", `%${sanitizedSearch}%`);
+            postsQuery = postsQuery.ilike("content", `%${escapedSearch}%`);
           } else if (type === "author") {
             const { data: matchingProfiles } = await supabase
               .from("profiles")
               .select("id")
-              .ilike("username", `%${sanitizedSearch}%`);
+              .ilike("username", `%${escapedSearch}%`)
+              .limit(50);
             const userIds =
               (matchingProfiles as { id: string }[] | null)?.map((p) => p.id) ||
               [];
@@ -114,7 +127,7 @@ export default async function HomePage({ searchParams }: HomePageProps) {
             }
           } else {
             postsQuery = postsQuery.or(
-              `title.ilike.%${sanitizedSearch}%,content.ilike.%${sanitizedSearch}%`
+              `title.ilike.%${escapedSearch}%,content.ilike.%${escapedSearch}%`
             );
           }
         }
@@ -132,7 +145,7 @@ export default async function HomePage({ searchParams }: HomePageProps) {
         postsQuery = postsQuery.range(from, to);
 
         const noticesPromise =
-          page === 1
+          page === 1 && shouldPinNotices
             ? (async () => {
                 let nQuery = supabase
                   .from("posts")
@@ -182,9 +195,8 @@ export default async function HomePage({ searchParams }: HomePageProps) {
     galleryResult = await galleryPromise;
   }
 
-  // Merge notices at top of Page 1 (avoid duplicate IDs)
   const combinedRawPosts =
-    page === 1 && galleryResult.noticePosts.length > 0
+    page === 1 && shouldPinNotices && galleryResult.noticePosts.length > 0
       ? [
           ...galleryResult.noticePosts,
           ...galleryResult.rawPosts.filter((p) => !p.is_notice),

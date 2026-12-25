@@ -3,9 +3,10 @@
 import { z } from "zod";
 import { revalidatePath, updateTag } from "next/cache";
 import { createClient } from "@/lib/supabase/server";
-import { createAdminClient } from "@/lib/supabase/admin";
 import { recordAuditLog } from "@/lib/audit";
+import { checkRateLimit } from "@/lib/ratelimit";
 import { POSTS_LIST_TAG } from "@/lib/publicQueries";
+import { escapeLikePattern, isAllowedStorageImageUrl } from "@/lib/urlSafety";
 import { Profile } from "@/types";
 
 const profileSchema = z.object({
@@ -13,9 +14,21 @@ const profileSchema = z.object({
     .string()
     .min(2, "닉네임은 최소 2자 이상이어야 합니다.")
     .max(20, "닉네임은 최대 20자까지 가능합니다.")
-    .regex(/^[a-zA-Z0-9가-힣_-]+$/, "닉네임에는 영문, 한글, 숫자, -, _만 사용할 수 있습니다."),
-  bio: z.string().max(200, "한 줄 소개는 최대 200자까지 가능합니다.").optional(),
-  avatar_url: z.string().url().optional().or(z.literal("")),
+    .regex(
+      /^[a-zA-Z0-9가-힣_-]+$/,
+      "닉네임에는 영문, 한글, 숫자, -, _만 사용할 수 있습니다."
+    ),
+  bio: z
+    .string()
+    .max(200, "한 줄 소개는 최대 200자까지 가능합니다.")
+    .optional(),
+  avatar_url: z
+    .string()
+    .refine(
+      (val) => val === "" || isAllowedStorageImageUrl(val, ["avatars"]),
+      "허용되지 않은 프로필 이미지 주소입니다."
+    )
+    .optional(),
 });
 
 export interface ProfileState {
@@ -36,9 +49,16 @@ export async function updateProfileAction(
     return { error: "로그인이 필요합니다." };
   }
 
-  const username = formData.get("username") as string;
-  const bio = (formData.get("bio") as string) || "";
-  const avatar_url = (formData.get("avatar_url") as string) || "";
+  const rateLimit = await checkRateLimit(`profile_update:${user.id}`, 10, 60);
+  if (!rateLimit.success) {
+    return {
+      error: "프로필 수정 요청이 너무 많습니다. 잠시 후 다시 시도해주세요.",
+    };
+  }
+
+  const username = ((formData.get("username") as string) || "").trim();
+  const bio = ((formData.get("bio") as string) || "").trim();
+  const avatar_url = ((formData.get("avatar_url") as string) || "").trim();
 
   const validated = profileSchema.safeParse({
     username,
@@ -47,10 +67,12 @@ export async function updateProfileAction(
   });
 
   if (!validated.success) {
-    return { error: validated.error.issues[0]?.message || "입력값이 올바르지 않습니다." };
+    return {
+      error:
+        validated.error.issues[0]?.message || "입력값이 올바르지 않습니다.",
+    };
   }
 
-  // Get current profile for audit diff and role preservation
   const { data: currentProfile } = await supabase
     .from("profiles")
     .select("*")
@@ -60,31 +82,41 @@ export async function updateProfileAction(
   const userCurrent = currentProfile as unknown as Profile | null;
   const existingRole = userCurrent?.role || "USER";
 
-  // If changing username, validate against reserved usernames and duplicates
   if (userCurrent && userCurrent.username !== username) {
-    const RESERVED = ["묵호", "mukho", "admin", "운영자", "관리자", "administrator", "root"];
-    if (RESERVED.some((r) => username.trim().toLowerCase() === r.toLowerCase()) && existingRole !== "ADMIN") {
+    const RESERVED = [
+      "묵호",
+      "mukho",
+      "admin",
+      "운영자",
+      "관리자",
+      "administrator",
+      "root",
+    ];
+    if (
+      RESERVED.some((r) => username.toLowerCase() === r.toLowerCase()) &&
+      existingRole !== "ADMIN"
+    ) {
       return { error: "생성할 수 없는 닉네임입니다." };
     }
 
     const { data: duplicate } = await supabase
       .from("profiles")
       .select("id")
-      .ilike("username", username.trim())
+      .ilike("username", escapeLikePattern(username))
       .neq("id", user.id)
       .maybeSingle();
 
     if (duplicate) {
-      return { error: "이미 사용 중인 닉네임입니다. 다른 닉네임을 입력해주세요." };
+      return {
+        error: "이미 사용 중인 닉네임입니다. 다른 닉네임을 입력해주세요.",
+      };
     }
   }
 
-  // Preserve existing role - regular users CANNOT escalate their role
   const updateData = {
-    username: username.trim(),
+    username,
     bio: bio || null,
     avatar_url: avatar_url || null,
-    role: existingRole,
     updated_at: new Date().toISOString(),
   };
 
@@ -94,19 +126,14 @@ export async function updateProfileAction(
     .eq("id", user.id);
 
   if (error) {
-    // If permission or constraint error, try admin client
-    const adminClient = createAdminClient();
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const { error: adminError } = await (adminClient.from("profiles") as any)
-      .update(updateData)
-      .eq("id", user.id);
-
-    if (adminError) {
-      return { error: `프로필 업데이트 실패: ${adminError.message}` };
+    if (error.code === "23505") {
+      return {
+        error: "이미 사용 중인 닉네임입니다. 다른 닉네임을 입력해주세요.",
+      };
     }
+    return { error: `프로필 업데이트 실패: ${error.message}` };
   }
 
-  // Record audit log
   await recordAuditLog({
     actorId: user.id,
     action: "PROFILE_UPDATE",
@@ -114,7 +141,7 @@ export async function updateProfileAction(
     targetId: user.id,
     metadata: {
       before: currentProfile,
-      after: updateData,
+      after: { ...updateData, role: existingRole },
     },
   });
 

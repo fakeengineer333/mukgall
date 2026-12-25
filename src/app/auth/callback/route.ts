@@ -1,8 +1,9 @@
 import { type NextRequest, NextResponse } from "next/server";
-import type { EmailOtpType } from "@supabase/supabase-js";
+import type { EmailOtpType, User } from "@supabase/supabase-js";
 import { createClient } from "@/lib/supabase/server";
 import { recordAuditLog } from "@/lib/audit";
-import { sanitizeRedirectPath } from "@/lib/urlSafety";
+import { isAllowedStorageImageUrl, sanitizeRedirectPath } from "@/lib/urlSafety";
+import { AuditAction } from "@/types";
 
 const VALID_EMAIL_OTP_TYPES = new Set<EmailOtpType>([
   "signup",
@@ -20,6 +21,62 @@ function parseEmailOtpType(raw: string | null): EmailOtpType | null {
     : null;
 }
 
+function resolveAuditActionForOtpType(type: EmailOtpType | null): AuditAction {
+  if (!type || type === "signup" || type === "invite") {
+    return "AUTH_SIGNUP";
+  }
+  if (type === "email_change") {
+    return "PROFILE_UPDATE";
+  }
+  return "AUTH_LOGIN";
+}
+
+async function syncConfirmedUserProfileMetadata(
+  supabase: Awaited<ReturnType<typeof createClient>>,
+  user: User
+): Promise<void> {
+  try {
+    const metaBio =
+      typeof user.user_metadata?.bio === "string"
+        ? user.user_metadata.bio.trim().slice(0, 200)
+        : "";
+    const metaAvatar =
+      typeof user.user_metadata?.avatar_url === "string"
+        ? user.user_metadata.avatar_url.trim()
+        : "";
+    const safeAvatar =
+      metaAvatar && isAllowedStorageImageUrl(metaAvatar, ["avatars"])
+        ? metaAvatar
+        : "";
+
+    if (!metaBio && !safeAvatar) return;
+
+    const { data: existing } = await supabase
+      .from("profiles")
+      .select("bio, avatar_url")
+      .eq("id", user.id)
+      .maybeSingle();
+
+    const row = existing as { bio: string | null; avatar_url: string | null } | null;
+    if (!row) return;
+
+    const updates: Record<string, string> = {};
+    if (!row.bio && metaBio) {
+      updates.bio = metaBio;
+    }
+    if (!row.avatar_url && safeAvatar) {
+      updates.avatar_url = safeAvatar;
+    }
+
+    if (Object.keys(updates).length > 0) {
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      await (supabase.from("profiles") as any).update(updates).eq("id", user.id);
+    }
+  } catch {
+    // Non-critical metadata sync
+  }
+}
+
 export async function GET(request: NextRequest) {
   const { searchParams, origin } = new URL(request.url);
   const code = searchParams.get("code");
@@ -32,12 +89,17 @@ export async function GET(request: NextRequest) {
   if (code) {
     const { data, error } = await supabase.auth.exchangeCodeForSession(code);
     if (!error && data.user) {
+      await syncConfirmedUserProfileMetadata(supabase, data.user);
       await recordAuditLog({
         actorId: data.user.id,
-        action: "AUTH_SIGNUP",
+        action: resolveAuditActionForOtpType(type),
         targetType: "profiles",
         targetId: data.user.id,
-        metadata: { method: "EMAIL_LINK_CONFIRMED", email: data.user.email },
+        metadata: {
+          method: "EMAIL_LINK_CONFIRMED",
+          otpType: type || "signup",
+          email: data.user.email,
+        },
       });
       return NextResponse.redirect(`${origin}${next}`);
     }
@@ -49,18 +111,22 @@ export async function GET(request: NextRequest) {
       token_hash,
     });
     if (!error && data.user) {
+      await syncConfirmedUserProfileMetadata(supabase, data.user);
       await recordAuditLog({
         actorId: data.user.id,
-        action: "AUTH_SIGNUP",
+        action: resolveAuditActionForOtpType(type),
         targetType: "profiles",
         targetId: data.user.id,
-        metadata: { method: "TOKEN_HASH_CONFIRMED", email: data.user.email },
+        metadata: {
+          method: "TOKEN_HASH_CONFIRMED",
+          otpType: type,
+          email: data.user.email,
+        },
       });
       return NextResponse.redirect(`${origin}${next}`);
     }
   }
 
-  // Redirect to login if confirmation fails
   return NextResponse.redirect(
     `${origin}/login?error=${encodeURIComponent("이메일 인증에 실패했거나 만료되었습니다.")}`
   );

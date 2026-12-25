@@ -54,14 +54,46 @@ export function HomeTabContainer({
     setActiveView(initialView);
   }
 
-  // In-memory cached data states
+  // In-memory cached data states synchronized with server props and tab activation
   const [rooms, setRooms] = useState<ChatRoom[]>(chatProps.rooms);
+  const [prevServerRooms, setPrevServerRooms] = useState<ChatRoom[]>(chatProps.rooms);
+  if (chatProps.rooms !== prevServerRooms) {
+    setPrevServerRooms(chatProps.rooms);
+    if (chatProps.rooms.length > 0 || initialView === "chat") {
+      setRooms(chatProps.rooms);
+    }
+  }
+
   const [userPosts, setUserPosts] = useState<Post[]>(myPageProps.posts);
   const [userComments, setUserComments] = useState<Comment[]>(myPageProps.comments);
+  const [prevServerPosts, setPrevServerPosts] = useState<Post[]>(myPageProps.posts);
+  const [prevServerComments, setPrevServerComments] = useState<Comment[]>(myPageProps.comments);
+  if (
+    myPageProps.posts !== prevServerPosts ||
+    myPageProps.comments !== prevServerComments
+  ) {
+    setPrevServerPosts(myPageProps.posts);
+    setPrevServerComments(myPageProps.comments);
+    if (
+      myPageProps.posts.length > 0 ||
+      myPageProps.comments.length > 0 ||
+      initialView === "mypage"
+    ) {
+      setUserPosts(myPageProps.posts);
+      setUserComments(myPageProps.comments);
+    }
+  }
+
   const [loadingChat, setLoadingChat] = useState(false);
   const [loadingMyPage, setLoadingMyPage] = useState(false);
-  const [chatLoaded, setChatLoaded] = useState(chatProps.rooms.length > 0);
-  const [myPageLoaded, setMyPageLoaded] = useState(myPageProps.posts.length > 0 || myPageProps.comments.length > 0);
+  const [chatLoaded, setChatLoaded] = useState(
+    initialView === "chat" || chatProps.rooms.length > 0
+  );
+  const [myPageLoaded, setMyPageLoaded] = useState(
+    initialView === "mypage" ||
+      myPageProps.posts.length > 0 ||
+      myPageProps.comments.length > 0
+  );
   const loadingChatRef = useRef(false);
   const loadingMyPageRef = useRef(false);
 
@@ -131,6 +163,38 @@ export function HomeTabContainer({
       return () => clearTimeout(timer);
     }
   }, [userProfile, chatLoaded, myPageLoaded]);
+
+  // Refresh active non-gallery tab data when switched so mutations (new/left room, new post/comment, profile edit) are reflected
+  useEffect(() => {
+    if (!userProfile) return;
+
+    if (activeView === "chat" && !loadingChatRef.current) {
+      loadingChatRef.current = true;
+      fetchUserChatRoomsAction()
+        .then((data) => {
+          setRooms(data);
+          setChatLoaded(true);
+        })
+        .catch(() => {})
+        .finally(() => {
+          loadingChatRef.current = false;
+          setLoadingChat(false);
+        });
+    } else if (activeView === "mypage" && !loadingMyPageRef.current) {
+      loadingMyPageRef.current = true;
+      fetchUserActivityAction()
+        .then((data) => {
+          setUserPosts(data.posts);
+          setUserComments(data.comments);
+          setMyPageLoaded(true);
+        })
+        .catch(() => {})
+        .finally(() => {
+          loadingMyPageRef.current = false;
+          setLoadingMyPage(false);
+        });
+    }
+  }, [activeView, userProfile]);
 
   // Listen to browser Back / Forward (PopState)
   useEffect(() => {

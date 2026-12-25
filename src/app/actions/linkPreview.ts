@@ -1,8 +1,6 @@
-"use server";
-
-import { createAdminClient } from "@/lib/supabase/admin";
-import { extractInternalPostId } from "@/lib/urlSafety";
-import { assertSafePublicUrl } from "@/lib/ssrfGuard";
+import { createPublicClient } from "@/lib/supabase/public";
+import { extractInternalPostId, isSafeHttpUrl } from "@/lib/urlSafety";
+import { fetchSafeBoundedHtml } from "@/lib/ssrfGuard";
 
 export interface LinkPreviewData {
   url: string;
@@ -21,6 +19,7 @@ interface CacheEntry {
 
 const ogCache = new Map<string, CacheEntry>();
 const CACHE_TTL_MS = 24 * 60 * 60 * 1000;
+const NEGATIVE_CACHE_TTL_MS = 60 * 1000;
 const MAX_CACHE_ENTRIES = 500;
 const MAX_REDIRECTS = 3;
 const MAX_HTML_BYTES = 256 * 1024;
@@ -40,6 +39,7 @@ function setOgCache(key: string, entry: CacheEntry) {
 function cleanUrl(rawUrl: string): string | null {
   try {
     let normalized = rawUrl.trim();
+    if (!normalized || normalized.length > 2048) return null;
     if (normalized.startsWith("/")) {
       return normalized;
     }
@@ -56,13 +56,14 @@ function cleanUrl(rawUrl: string): string | null {
   }
 }
 
-function resolveUrl(
+function resolveSafeHttpUrl(
   relativeOrAbsolute: string | null | undefined,
   baseUrl: string
 ): string | null {
   if (!relativeOrAbsolute) return null;
   try {
-    return new URL(relativeOrAbsolute, baseUrl).toString();
+    const resolved = new URL(relativeOrAbsolute, baseUrl).toString();
+    return isSafeHttpUrl(resolved) ? resolved : null;
   } catch {
     return null;
   }
@@ -112,87 +113,6 @@ function extractMetaTag(html: string, propertyOrName: string): string | null {
   return null;
 }
 
-async function fetchSafeHtml(
-  initialUrl: string,
-  signal: AbortSignal
-): Promise<{ response: Response; finalUrl: string } | null> {
-  let currentUrl = initialUrl;
-
-  for (let hops = 0; hops <= MAX_REDIRECTS; hops++) {
-    const safeUrl = await assertSafePublicUrl(currentUrl);
-    const response = await fetch(safeUrl.toString(), {
-      signal,
-      redirect: "manual",
-      headers: {
-        "User-Agent":
-          "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36",
-        Accept:
-          "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
-        "Accept-Language": "ko-KR,ko;q=0.9,en-US;q=0.8,en;q=0.7",
-      },
-    });
-
-    if (
-      response.status === 301 ||
-      response.status === 302 ||
-      response.status === 303 ||
-      response.status === 307 ||
-      response.status === 308
-    ) {
-      const location = response.headers.get("location");
-      await response.body?.cancel().catch(() => {});
-      if (!location || hops === MAX_REDIRECTS) {
-        return null;
-      }
-      currentUrl = new URL(location, safeUrl).toString();
-      continue;
-    }
-
-    return { response, finalUrl: safeUrl.toString() };
-  }
-
-  return null;
-}
-
-async function readBoundedHtml(response: Response): Promise<string> {
-  if (!response.body) {
-    const text = await response.text();
-    return text.slice(0, MAX_HTML_BYTES);
-  }
-
-  const reader = response.body.getReader();
-  const decoder = new TextDecoder("utf-8", { fatal: false });
-  let totalBytes = 0;
-  let html = "";
-
-  try {
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done || !value) break;
-
-      const remaining = MAX_HTML_BYTES - totalBytes;
-      if (remaining <= 0) {
-        await reader.cancel().catch(() => {});
-        break;
-      }
-
-      const chunk = value.byteLength > remaining ? value.subarray(0, remaining) : value;
-      totalBytes += chunk.byteLength;
-      html += decoder.decode(chunk, { stream: true });
-
-      if (html.toLowerCase().includes("</head>") || totalBytes >= MAX_HTML_BYTES) {
-        await reader.cancel().catch(() => {});
-        break;
-      }
-    }
-    html += decoder.decode();
-  } finally {
-    reader.releaseLock();
-  }
-
-  return html;
-}
-
 interface InternalPostPreviewRow {
   id: number;
   title: string;
@@ -200,14 +120,18 @@ interface InternalPostPreviewRow {
   author: { username: string | null } | null;
 }
 
-export async function getLinkPreviewAction(
+/**
+ * Server-only OpenGraph fetcher (NOT a `"use server"` public action; invoked solely through
+ * rate-limited `/api/og-preview`). Uses DNS-pinned sockets on every redirect hop.
+ */
+export async function fetchLinkPreview(
   rawUrl: string
 ): Promise<LinkPreviewData | null> {
   // 1. FAST-PATH: Direct DB lookup strictly for internal Mukho Gallery post links
   const internalPostId = extractInternalPostId(rawUrl);
   if (internalPostId !== null) {
     try {
-      const supabase = createAdminClient();
+      const supabase = createPublicClient();
       const { data } = await supabase
         .from("posts")
         .select("id, title, image_urls, author:profiles(username)")
@@ -233,8 +157,10 @@ export async function getLinkPreviewAction(
         };
       }
     } catch (e) {
-      console.warn("[getLinkPreviewAction] Internal post lookup notice:", e);
+      console.warn("[fetchLinkPreview] Internal post lookup notice:", e);
     }
+    // Never fall through to self-HTTP loopback when an internal post is deleted or missing
+    return null;
   }
 
   const url = cleanUrl(rawUrl);
@@ -249,35 +175,41 @@ export async function getLinkPreviewAction(
   const timeout = setTimeout(() => controller.abort(), 4000);
 
   try {
-    const fetched = await fetchSafeHtml(url, controller.signal);
-    if (!fetched) {
-      setOgCache(url, { data: null, expiresAt: Date.now() + 60 * 1000 });
+    const fetched = await fetchSafeBoundedHtml(url, {
+      signal: controller.signal,
+      maxRedirects: MAX_REDIRECTS,
+      maxBytes: MAX_HTML_BYTES,
+    });
+
+    if (!fetched || fetched.statusCode < 200 || fetched.statusCode >= 300) {
+      setOgCache(url, {
+        data: null,
+        expiresAt: Date.now() + NEGATIVE_CACHE_TTL_MS,
+      });
       return null;
     }
 
-    const { response, finalUrl } = fetched;
-    const parsedUrl = new URL(finalUrl);
-    const hostname = parsedUrl.hostname.replace(/^www\./, "");
-
-    if (!response.ok) {
-      await response.body?.cancel().catch(() => {});
-      setOgCache(url, { data: null, expiresAt: Date.now() + 60 * 1000 });
-      return null;
-    }
-
-    const contentType = response.headers.get("content-type") || "";
+    const { finalUrl, html, contentType } = fetched;
     if (
       contentType &&
       !contentType.includes("text/html") &&
       !contentType.includes("application/xhtml+xml") &&
       !contentType.includes("text/plain")
     ) {
-      await response.body?.cancel().catch(() => {});
       setOgCache(url, { data: null, expiresAt: Date.now() + CACHE_TTL_MS });
       return null;
     }
 
-    const html = await readBoundedHtml(response);
+    if (!html) {
+      setOgCache(url, {
+        data: null,
+        expiresAt: Date.now() + NEGATIVE_CACHE_TTL_MS,
+      });
+      return null;
+    }
+
+    const parsedUrl = new URL(finalUrl);
+    const hostname = parsedUrl.hostname.replace(/^www\./, "");
 
     const ogTitle =
       extractMetaTag(html, "og:title") ||
@@ -302,7 +234,7 @@ export async function getLinkPreviewAction(
       extractMetaTag(html, "twitter:image") ||
       extractMetaTag(html, "twitter:image:src");
 
-    const image = resolveUrl(ogImageRaw, finalUrl);
+    const image = resolveSafeHttpUrl(ogImageRaw, finalUrl);
 
     const siteName =
       extractMetaTag(html, "og:site_name") ||
@@ -318,19 +250,22 @@ export async function getLinkPreviewAction(
     } else {
       faviconRaw = "/favicon.ico";
     }
-    const favicon = resolveUrl(faviconRaw, finalUrl);
+    const favicon = resolveSafeHttpUrl(faviconRaw, finalUrl);
 
     if (!title && !ogDesc && !image) {
-      setOgCache(url, { data: null, expiresAt: Date.now() + 60 * 1000 });
+      setOgCache(url, {
+        data: null,
+        expiresAt: Date.now() + NEGATIVE_CACHE_TTL_MS,
+      });
       return null;
     }
 
     const result: LinkPreviewData = {
       url: finalUrl,
-      title: title || hostname,
-      description: ogDesc || null,
+      title: (title || hostname).slice(0, 300),
+      description: ogDesc ? ogDesc.slice(0, 500) : null,
       image,
-      siteName,
+      siteName: siteName ? siteName.slice(0, 100) : hostname,
       favicon,
       hostname,
     };
@@ -338,7 +273,10 @@ export async function getLinkPreviewAction(
     setOgCache(url, { data: result, expiresAt: Date.now() + CACHE_TTL_MS });
     return result;
   } catch {
-    setOgCache(url, { data: null, expiresAt: Date.now() + 60 * 1000 });
+    setOgCache(url, {
+      data: null,
+      expiresAt: Date.now() + NEGATIVE_CACHE_TTL_MS,
+    });
     return null;
   } finally {
     clearTimeout(timeout);

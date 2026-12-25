@@ -5,13 +5,19 @@ import { headers } from "next/headers";
 import { after } from "next/server";
 import { createClient } from "@/lib/supabase/server";
 import { getAuthProfile, getAuthUser } from "@/lib/auth";
-import { recordPostViewDirect } from "@/app/actions/post";
-import { hashClientFingerprint } from "@/lib/ssrfGuard";
+import { recordPostViewServer } from "@/lib/postViews";
+import { extractClientIp, hashClientIpHmac } from "@/lib/ssrfGuard";
 import { PostDetailView } from "@/components/gallery/PostDetailView";
 import { Post, Comment } from "@/types";
 
 interface PostPageProps {
   params: Promise<{ id: string }>;
+}
+
+function parseValidPostId(raw: string): number | null {
+  if (!/^\d+$/.test(raw)) return null;
+  const parsed = Number.parseInt(raw, 10);
+  return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : null;
 }
 
 const getPostById = cache(async (postId: number) => {
@@ -27,8 +33,8 @@ export async function generateMetadata({
   params,
 }: PostPageProps): Promise<Metadata> {
   const resolvedParams = await params;
-  const postId = Number(resolvedParams.id);
-  if (Number.isNaN(postId)) {
+  const postId = parseValidPostId(resolvedParams.id);
+  if (postId === null) {
     return { title: "게시글" };
   }
 
@@ -64,27 +70,31 @@ export async function generateMetadata({
 
 export default async function PostDetailPage({ params }: PostPageProps) {
   const resolvedParams = await params;
-  const postId = Number(resolvedParams.id);
+  const postId = parseValidPostId(resolvedParams.id);
 
-  if (Number.isNaN(postId)) {
+  if (postId === null) {
     notFound();
   }
 
   const supabase = await createClient();
 
-  // Parallelize auth, post details, comments, and request headers in 1 step
-  const [userProfile, user, { data: post, error }, { data: comments }, headersList] =
-    await Promise.all([
-      getAuthProfile(),
-      getAuthUser(),
-      getPostById(postId),
-      supabase
-        .from("comments")
-        .select("*, author:profiles(*)")
-        .eq("post_id", postId)
-        .order("created_at", { ascending: true }),
-      headers(),
-    ]);
+  const [
+    userProfile,
+    user,
+    { data: post, error },
+    { data: comments },
+    headersList,
+  ] = await Promise.all([
+    getAuthProfile(),
+    getAuthUser(),
+    getPostById(postId),
+    supabase
+      .from("comments")
+      .select("*, author:profiles(*)")
+      .eq("post_id", postId)
+      .order("created_at", { ascending: true }),
+    headers(),
+  ]);
 
   if (error || !post) {
     notFound();
@@ -93,25 +103,19 @@ export default async function PostDetailPage({ params }: PostPageProps) {
   const typedPost = post as unknown as Post;
   const isAdmin = userProfile?.role === "ADMIN";
 
-  // If deleted and not admin, return notFound
   if (typedPost.deleted_at && !isAdmin) {
     notFound();
   }
 
-  // Compute client fingerprint before after() (headers() cannot be called inside after() in Server Components)
-  const forwardedFor = headersList.get("x-forwarded-for");
-  const clientIp = forwardedFor
-    ? forwardedFor.split(",")[0].trim()
-    : headersList.get("x-real-ip") || "127.0.0.1";
-  const userAgent = headersList.get("user-agent") || "";
-  const ipHash = hashClientFingerprint(
-    clientIp,
-    userAgent,
-    new Date().toISOString().slice(0, 10)
-  );
-  const viewerUserId = user?.id || null;
+  // Only count views on active (non-deleted) posts
+  if (!typedPost.deleted_at) {
+    const clientIp = extractClientIp(headersList);
+    const today = new Date().toISOString().slice(0, 10);
+    const ipHash = hashClientIpHmac(clientIp, `view:${today}`);
+    const viewerUserId = user?.id || null;
 
-  after(() => recordPostViewDirect(postId, ipHash, viewerUserId));
+    after(() => recordPostViewServer(postId, ipHash, viewerUserId));
+  }
 
   const typedComments = (comments || []) as unknown as Comment[];
 

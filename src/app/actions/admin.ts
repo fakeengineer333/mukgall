@@ -2,7 +2,7 @@
 
 import { createClient } from "@/lib/supabase/server";
 import { createAdminClient, isServiceRoleConfigured } from "@/lib/supabase/admin";
-import { sanitizePostgrestFilterValue } from "@/lib/urlSafety";
+import { escapeLikePattern, sanitizePostgrestFilterValue } from "@/lib/urlSafety";
 import { AuditLog, Post, Comment } from "@/types";
 
 export interface AdminStatsData {
@@ -13,7 +13,11 @@ export interface AdminStatsData {
   totalAuditLogs: number;
 }
 
-export async function getAdminStatsAction(): Promise<{ success: boolean; data?: AdminStatsData; error?: string }> {
+export async function getAdminStatsAction(): Promise<{
+  success: boolean;
+  data?: AdminStatsData;
+  error?: string;
+}> {
   const supabase = await createClient();
   const {
     data: { user },
@@ -31,8 +35,7 @@ export async function getAdminStatsAction(): Promise<{ success: boolean; data?: 
     return { success: false, error: "관리자 권한이 필요합니다." };
   }
 
-  const hasServiceRole = isServiceRoleConfigured();
-  const db = hasServiceRole ? createAdminClient() : supabase;
+  const db = isServiceRoleConfigured() ? createAdminClient() : supabase;
 
   const [
     { count: totalUsers },
@@ -88,20 +91,25 @@ export async function fetchAuditLogsAction({
     return [];
   }
 
-  const hasServiceRole = isServiceRoleConfigured();
-  const db = hasServiceRole ? createAdminClient() : supabase;
+  const boundedLimit = Number.isFinite(limit)
+    ? Math.min(Math.max(1, Math.trunc(limit)), 200)
+    : 50;
+
+  const db = isServiceRoleConfigured() ? createAdminClient() : supabase;
 
   let query = db
     .from("audit_logs")
     .select("*, actor:profiles(*)")
     .order("created_at", { ascending: false })
-    .limit(limit);
+    .limit(boundedLimit);
 
   if (action && action !== "ALL") {
     query = query.eq("action", action);
   }
 
-  const sanitizedSearch = search ? sanitizePostgrestFilterValue(search) : "";
+  const sanitizedSearch = search
+    ? escapeLikePattern(sanitizePostgrestFilterValue(search))
+    : "";
   if (sanitizedSearch) {
     query = query.or(
       `ip_address.ilike.%${sanitizedSearch}%,target_id.ilike.%${sanitizedSearch}%,target_type.ilike.%${sanitizedSearch}%`
@@ -138,23 +146,27 @@ export async function fetchDeletedContentAction(): Promise<{
     return { posts: [], comments: [] };
   }
 
-  const adminClient = createAdminClient();
+  const db = isServiceRoleConfigured() ? createAdminClient() : supabase;
 
   const [{ data: deletedPosts }, { data: deletedComments }] = await Promise.all([
-    adminClient
+    db
       .from("posts")
       .select("*, author:profiles(*)")
       .not("deleted_at", "is", null)
-      .order("deleted_at", { ascending: false }),
-    adminClient
+      .order("deleted_at", { ascending: false })
+      .limit(200),
+    db
       .from("comments")
       .select("*, author:profiles(*), post:posts(id, title)")
       .not("deleted_at", "is", null)
-      .order("deleted_at", { ascending: false }),
+      .order("deleted_at", { ascending: false })
+      .limit(200),
   ]);
 
   return {
     posts: (deletedPosts || []) as unknown as Post[],
-    comments: (deletedComments || []) as unknown as (Comment & { post?: Post | null })[],
+    comments: (deletedComments || []) as unknown as (Comment & {
+      post?: Post | null;
+    })[],
   };
 }

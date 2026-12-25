@@ -24,7 +24,9 @@ const ACTION_OPTIONS = [
   { value: "POST_RESTORE", label: "게시글 복구" },
   { value: "COMMENT_CREATE", label: "댓글 작성" },
   { value: "COMMENT_DELETE", label: "댓글 삭제" },
+  { value: "COMMENT_RESTORE", label: "댓글 복구" },
   { value: "CHAT_ROOM_CREATE", label: "채팅방 생성" },
+  { value: "CHAT_ROOM_UPDATE", label: "채팅방 설정 변경" },
   { value: "CHAT_ROOM_LEAVE", label: "채팅방 퇴장" },
   { value: "PROFILE_UPDATE", label: "프로필 수정" },
 ];

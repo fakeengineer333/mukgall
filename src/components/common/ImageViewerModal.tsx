@@ -13,6 +13,7 @@ import {
   ExternalLink,
   Download,
 } from "lucide-react";
+import { isSafeHttpUrl } from "@/lib/urlSafety";
 
 export interface ImageViewerModalProps {
   isOpen: boolean;
@@ -142,6 +143,11 @@ export function ImageViewerModal({
 
   if (!isOpen || !currentImageUrl) return null;
 
+  const isSafeImageHref =
+    currentImageUrl.startsWith("/") ||
+    currentImageUrl.startsWith("blob:") ||
+    isSafeHttpUrl(currentImageUrl);
+
   const isScrollable = viewMode === "fit-width" || zoomLevel > 1;
 
   return (
@@ -231,27 +237,31 @@ export function ImageViewerModal({
           )}
 
           {/* Open Original in New Tab */}
-          <a
-            href={currentImageUrl}
-            target="_blank"
-            rel="noopener noreferrer"
-            className="p-1.5 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-zinc-300 hover:text-white transition-colors"
-            title="새 탭에서 원본 열기"
-          >
-            <ExternalLink className="h-4 w-4" />
-          </a>
+          {isSafeImageHref && (
+            <a
+              href={currentImageUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="p-1.5 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-zinc-300 hover:text-white transition-colors"
+              title="새 탭에서 원본 열기"
+            >
+              <ExternalLink className="h-4 w-4" />
+            </a>
+          )}
 
           {/* Download Original Image */}
-          <a
-            href={currentImageUrl}
-            download={`mukgall-${currentIndex + 1}.png`}
-            target="_blank"
-            rel="noopener noreferrer"
-            className="p-1.5 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-zinc-300 hover:text-white transition-colors"
-            title="이미지 저장"
-          >
-            <Download className="h-4 w-4" />
-          </a>
+          {isSafeImageHref && (
+            <a
+              href={currentImageUrl}
+              download={`mukgall-${currentIndex + 1}.png`}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="p-1.5 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-zinc-300 hover:text-white transition-colors"
+              title="이미지 저장"
+            >
+              <Download className="h-4 w-4" />
+            </a>
+          )}
 
           {/* Close Button */}
           <button

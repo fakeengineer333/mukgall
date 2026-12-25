@@ -17,7 +17,10 @@ import {
 } from "lucide-react";
 import { ChatRoom, Profile } from "@/types";
 import { leaveChatRoomAction, updateChatRoomAction } from "@/app/actions/chat";
-import { uploadImageToStorage } from "@/lib/storage";
+import {
+  resolveClientChatImageUrl,
+  uploadImageToStorage,
+} from "@/lib/storage";
 import { createClient } from "@/lib/supabase/client";
 import { Avatar } from "@/components/ui/avatar";
 import { Badge } from "@/components/ui/badge";
@@ -27,12 +30,14 @@ import { Input } from "@/components/ui/input";
 interface ChatRoomHeaderProps {
   room: ChatRoom;
   participants: (Profile & { joined_at?: string })[];
+  partnerProfile?: Profile | null;
   currentUserId: string;
 }
 
 export function ChatRoomHeader({
   room,
   participants,
+  partnerProfile = null,
   currentUserId,
 }: ChatRoomHeaderProps) {
   const router = useRouter();
@@ -42,8 +47,10 @@ export function ChatRoomHeader({
 
   const isGroup = room.is_group;
   const isHost = isGroup && room.created_by === currentUserId;
-  const otherUser = participants.find((p) => p.id !== currentUserId);
-  const isSelfChat = !isGroup && (participants.length === 1 || !otherUser);
+  const activeOtherUser = participants.find((p) => p.id !== currentUserId);
+  const otherUser = activeOtherUser || partnerProfile || undefined;
+  const isSelfChat =
+    Boolean(room.is_self) || (!isGroup && !otherUser && participants.length <= 1);
   const myProfile = participants.find((p) => p.id === currentUserId);
 
   // Room Settings State
@@ -73,8 +80,13 @@ export function ChatRoomHeader({
           if (updated) {
             if (updated.name) setRoomName(updated.name);
             if (updated.avatar_url !== undefined) {
-              setRoomAvatarUrl(updated.avatar_url || "");
-              setAvatarPreview(null);
+              void (async () => {
+                const resolvedUrl = updated.avatar_url
+                  ? await resolveClientChatImageUrl(updated.avatar_url)
+                  : "";
+                setRoomAvatarUrl(resolvedUrl || "");
+                setAvatarPreview(null);
+              })();
             }
           }
         }

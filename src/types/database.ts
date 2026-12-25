@@ -192,6 +192,7 @@ export interface Database {
           name: string | null;
           avatar_url: string | null;
           is_group: boolean;
+          is_self?: boolean;
           created_by: string | null;
           created_at: string;
         };
@@ -200,6 +201,7 @@ export interface Database {
           name?: string | null;
           avatar_url?: string | null;
           is_group?: boolean;
+          is_self?: boolean;
           created_by?: string | null;
           created_at?: string;
         };
@@ -208,6 +210,7 @@ export interface Database {
           name?: string | null;
           avatar_url?: string | null;
           is_group?: boolean;
+          is_self?: boolean;
           created_by?: string | null;
           created_at?: string;
         };
@@ -344,6 +347,12 @@ export interface Database {
           p_room_id: string;
           p_name: string;
           p_avatar_url: string | null;
+        };
+        Returns: Json;
+      };
+      leave_chat_room: {
+        Args: {
+          p_room_id: string;
         };
         Returns: Json;
       };
